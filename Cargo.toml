@@ -1,0 +1,13 @@
+[package]
+name = "pdf-reada"
+version = "0.1.0"
+edition = "2021"
+description = "Open source PDF viewer for Windows"
+readme = "README.md"
+publish = false
+
+[dependencies]
+eframe = "0.31"
+pdfium-render = "0.9"
+rfd = "0.15"
+image = { version = "0.25", default-features = false }
