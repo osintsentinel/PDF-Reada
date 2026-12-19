@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 eframe = "0.31"
 pdfium-render = "0.9"
-rfd = "0.15"
+rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["ico"] }
 
 [build-dependencies]
