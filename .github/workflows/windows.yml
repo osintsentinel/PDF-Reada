@@ -1,0 +1,46 @@
+name: Windows build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download pdfium (Windows x64)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz -OutFile pdfium.tgz
+          New-Item -ItemType Directory -Force pdfium | Out-Null
+          tar -xzf pdfium.tgz -C pdfium
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --release
+        env:
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}\pdfium\bin
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/PDF-Reada | Out-Null
+          Copy-Item target/release/pdf-reada.exe dist/PDF-Reada/
+          Copy-Item pdfium/bin/pdfium.dll dist/PDF-Reada/
+          Copy-Item LICENSE dist/PDF-Reada/
+          Copy-Item pdfium/LICENSE dist/PDF-Reada/PDFIUM-LICENSE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDF-Reada-windows-x64
+          path: dist/PDF-Reada
