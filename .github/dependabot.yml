@@ -7,10 +7,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Only patch releases arrive as routine PRs. A 0.x -> 0.y bump of eframe, rfd and the like
+    # is a breaking change that needs code changes, so those are done by hand.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       rust-crates:
         patterns: ["*"]
-        update-types: [minor, patch]
     open-pull-requests-limit: 5
   - package-ecosystem: github-actions
     directory: /
