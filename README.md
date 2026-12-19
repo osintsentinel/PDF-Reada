@@ -2,7 +2,13 @@
 
 An open source PDF viewer for Windows, written in Rust with [egui](https://github.com/emilk/egui) and [pdfium](https://pdfium.googlesource.com/pdfium/) (via `pdfium-render`).
 
-Current features: open a PDF (button or drag and drop), page navigation, zoom.
+Features:
+
+- Continuous scrolling through the whole document, fitted to the window width and centred (also when maximised)
+- Text search with highlighting (case-insensitive): `Ctrl+F`, `Enter` / `Shift+Enter` for next / previous
+- Zoom: `Ctrl+Plus` / `Ctrl+Minus`, `Ctrl`+mouse wheel, `Ctrl+0` to fit width
+- Open with `Ctrl+O`, drag and drop, or `pdf-reada.exe file.pdf` (so "Open with…" works)
+- `Page Up` / `Page Down` / `Home` / `End` to move around
 
 ## Build
 
