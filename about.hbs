@@ -1,0 +1,21 @@
+THIRD-PARTY NOTICES
+===================
+
+PDF-Reada is built from the open source components below. Each is used under the licence
+shown, and the licence texts are reproduced in full. The pdfium PDF engine (pdfium.dll) and
+its own dependencies are covered by the files in the "licenses" folder.
+
+Generated with `cargo about generate about.hbs`. Regenerate it whenever dependencies change.
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{name}}
+
+Used by:
+{{#each used_by}}
+  - {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{crate.repository}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

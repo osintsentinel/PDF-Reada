@@ -25,6 +25,18 @@ pub fn bind_pdfium() -> Result<Pdfium, PdfiumError> {
     Ok(Pdfium::new(Pdfium::bind_to_system_library()?))
 }
 
+/// Whether the document's security settings allow printing. We print rendered pages, which
+/// is the low-quality route the PDF specification permits even when high quality is denied.
+///
+/// Limitation: the PDF library can only read these flags for encryption revisions 2 to 4
+/// (RC4 and AES-128). For AES-256 files it reports an error, and we then allow printing
+/// rather than block every modern encrypted PDF. PDF permission flags are advisory anyway.
+pub fn may_print(doc: &PdfDocument) -> bool {
+    let permissions = doc.permissions();
+    permissions.can_print_high_quality().unwrap_or(true)
+        || permissions.can_print_only_low_quality().unwrap_or(false)
+}
+
 pub fn is_password_error(e: &PdfiumError) -> bool {
     matches!(
         e,
@@ -444,6 +456,29 @@ pub mod tests {
             rects[0][3] > rects[1][3],
             "first line is higher on the page"
         );
+    }
+
+    #[test]
+    fn respects_the_documents_no_printing_setting() {
+        let s = session();
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let locked = s
+            .pdfium
+            .load_pdf_from_file(&format!("{dir}/tests/fixtures/no-print.pdf"), None)
+            .unwrap();
+        assert!(!may_print(&locked), "AES-128 fixture forbids printing");
+        let open = s
+            .pdfium
+            .load_pdf_from_file(
+                &format!("{dir}/tests/fixtures/encrypted.pdf"),
+                Some("secret"),
+            )
+            .unwrap();
+        assert!(may_print(&open), "encrypted but printing allowed");
+        let plain = make_pdf(s.pdfium, "may-print", &[&["x"]]);
+        assert!(may_print(
+            &s.pdfium.load_pdf_from_file(&plain, None).unwrap()
+        ));
     }
 
     #[test]

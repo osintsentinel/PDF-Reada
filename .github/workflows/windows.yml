@@ -28,8 +28,31 @@ jobs:
         env:
           PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}\pdfium\bin
 
+      # Real printing through Windows' print system into a PDF, read back with pdfium.
+      # Informational: if the runner has no "Microsoft Print to PDF" printer it says so.
+      - name: Print test (Microsoft Print to PDF)
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: cargo test --release prints_to_microsoft_print_to_pdf -- --nocapture
+        env:
+          PDFREADA_PRINT_TEST: "1"
+          PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}\pdfium\bin
+
       - name: Build
         run: cargo build --release
+
+      # Keeps the "nothing to install" promise honest: fail if the exe ever starts
+      # importing the Visual C++ runtime.
+      - name: Check the exe needs no Visual C++ runtime
+        shell: pwsh
+        run: |
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target/release/pdf-reada.exe"))
+          foreach ($dll in 'VCRUNTIME', 'MSVCP', 'api-ms-win-crt') {
+            if ($text -match $dll) { throw "pdf-reada.exe imports $dll; the C runtime should be linked statically." }
+          }
+          $size = [math]::Round((Get-Item target/release/pdf-reada.exe).Length / 1MB, 2)
+          Write-Host "::notice title=Executable::pdf-reada.exe is $size MB and imports no Visual C++ runtime"
 
       - name: Package
         shell: pwsh
@@ -38,7 +61,12 @@ jobs:
           Copy-Item target/release/pdf-reada.exe dist/PDF-Reada/
           Copy-Item pdfium/bin/pdfium.dll dist/PDF-Reada/
           Copy-Item LICENSE dist/PDF-Reada/
-          Copy-Item pdfium/LICENSE dist/PDF-Reada/PDFIUM-LICENSE
+          Copy-Item THIRD_PARTY_NOTICES.txt dist/PDF-Reada/
+          Copy-Item assets/README.txt dist/PDF-Reada/
+          New-Item -ItemType Directory -Force dist/PDF-Reada/licenses/pdfium | Out-Null
+          Copy-Item pdfium/licenses/* dist/PDF-Reada/licenses/pdfium/
+          Copy-Item pdfium/LICENSE dist/PDF-Reada/licenses/pdfium/pdfium-binaries-LICENSE.txt
+          Copy-Item pdfium/VERSION dist/PDF-Reada/licenses/pdfium/VERSION.txt
 
       - uses: actions/upload-artifact@v4
         with:

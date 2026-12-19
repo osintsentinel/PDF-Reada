@@ -2346,7 +2346,9 @@ dependencies = [
  "eframe",
  "image",
  "pdfium-render",
+ "raw-window-handle",
  "rfd",
+ "windows-sys 0.101.0",
  "winresource",
 ]
 

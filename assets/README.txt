@@ -1,0 +1,56 @@
+PDF-Reada
+=========
+A small, open source PDF viewer for Windows.
+Source code and updates: https://github.com/osintsentinel/PDF-Reada
+
+
+RUN IT
+------
+Double-click pdf-reada.exe. There is nothing to install and it needs no admin rights.
+Keep pdfium.dll in the same folder as the .exe - the viewer can't start without it.
+
+Open a PDF with Ctrl+O, by dragging it onto the window, or from File Explorer (below).
+
+
+MAKE IT YOUR DEFAULT PDF VIEWER
+-------------------------------
+1. Put this folder somewhere permanent, for example C:\Tools\PDF-Reada.
+   (If you move or delete it later, Windows loses track of the app.)
+2. In File Explorer, right-click any PDF and choose "Open with", then "Choose another app".
+3. Scroll to the bottom of the list and choose "Choose an app on your PC"
+   (Windows 10: "Look for another app on this PC"), then pick pdf-reada.exe.
+4. Click "Always".
+
+To undo it: Settings > Apps > Default apps > search for ".pdf" and pick another app.
+
+
+"WINDOWS PROTECTED YOUR PC"
+---------------------------
+PDF-Reada is not code-signed yet, so Windows SmartScreen or your browser may warn about a
+new, unrecognised program the first time. Click "More info", then "Run anyway".
+To be sure your download is genuine, compare its SHA-256 with SHA256SUMS.txt on the
+release page:  Get-FileHash .\PDF-Reada-<version>-windows-x64.zip -Algorithm SHA256
+
+
+KEYS AND MOUSE
+--------------
+Ctrl+O  Open            Ctrl+P  Print           Ctrl+F  Find (Enter / Shift+Enter: next / previous)
+Ctrl+C  Copy selection  Ctrl+A  Select all      Esc     Clear selection
+Ctrl+[  Rotate left     Ctrl+]  Rotate right    Ctrl+0  Fit width
+Ctrl +/-  or Ctrl+mouse wheel  Zoom             Page Up / Page Down / Home / End  Move around
+
+Right-click anywhere on the page for a menu. Choose "Scroll" (drag the page to scroll) or
+"Select text" (drag to select). Middle-mouse drag always scrolls.
+
+
+WHAT IT DOESN'T DO
+------------------
+It is a viewer: no annotating, form filling, signing or editing. It keeps no settings,
+history or cache, and it never connects to the internet.
+
+
+LICENCES
+--------
+PDF-Reada is released under the MIT licence (LICENSE).
+It includes the pdfium PDF engine and Rust libraries; their licences are in
+THIRD_PARTY_NOTICES.txt and in the licenses folder.

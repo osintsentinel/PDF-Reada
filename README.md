@@ -1,23 +1,56 @@
+<p align="center"><img src="assets/icon-128.png" alt="PDF-Reada icon" width="96"></p>
+
 # PDF-Reada
 
-An open source PDF viewer for Windows, written in Rust with [egui](https://github.com/emilk/egui) and [pdfium](https://pdfium.googlesource.com/pdfium/) (via `pdfium-render`).
+A small, fast, open source PDF viewer for Windows. No installer, no account, no network, no bloat.
 
-Features:
+It does one thing: open a PDF and let you read, search, copy and print it.
 
-- Continuous scrolling through the whole document, fitted to the window width and centred (also when maximised)
-- **Scroll** tool (default): drag the page to scroll. Middle-mouse drag always scrolls
-- **Select text** tool: drag to select across lines and pages, `Ctrl+C` to copy, `Ctrl+A` to select all, `Esc` to clear
-- Text search with highlighting (case-insensitive): `Ctrl+F`, `Enter` / `Shift+Enter` for next / previous
-- Right-click menu: switch Scroll / Select text, Copy, Select all, Rotate, Zoom, Find
-- Rotate the view left or right with the toolbar arrows, or `Ctrl+[` / `Ctrl+]`
+- **Portable.** Unzip and run `pdf-reada.exe`. Nothing to install, no admin rights, no Visual C++ runtime needed (CI checks this on every build).
+- **Light.** A native Rust program: one ~5 MB exe plus the pdfium engine (`pdfium.dll`, ~8 MB). No Electron, no browser engine, no .NET.
+- **Private.** It never connects to the internet and keeps no settings, history or cache. There is no telemetry, updater or ads. It contains no networking code.
+- **Viewer only.** No annotating, form filling, signing or editing, on purpose.
+
+## What it does
+
+- Continuous scrolling, fitted to the window width and centred, also when maximised
+- **Scroll** tool (default): drag the page to scroll. **Select text** tool: drag to select across lines and pages, then copy
+- Text search with highlighting: `Ctrl+F`, `Enter` / `Shift+Enter` for next / previous
+- **Print** (`Ctrl+P`, the Print… button or the right-click menu): the standard Windows print dialog with printer, page range, copies and collate. Pages are shrunk to fit, never enlarged, centred, and landscape pages are turned to fit. It follows your view rotation. A PDF's "no printing" setting is respected (see *Limits*)
+- Rotate the view left or right (toolbar, or `Ctrl+[` / `Ctrl+]`)
 - Password-protected PDFs: you are asked for the password when you open one
-- Zoom: `Ctrl+Plus` / `Ctrl+Minus`, `Ctrl`+mouse wheel, `Ctrl+0` to fit width
-- Open with `Ctrl+O`, drag and drop, or `pdf-reada.exe file.pdf` (so "Open with…" works)
-- `Page Up` / `Page Down` / `Home` / `End` to move around
+- Zoom with `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl`+mouse wheel; `Ctrl+0` fits the width
+- Right-click menu: Scroll / Select text, Copy, Select all, Rotate, Zoom, Fit width, Find, Print
+- Open with `Ctrl+O`, drag and drop, or `pdf-reada.exe file.pdf`
+
+## Install
+
+1. Download `PDF-Reada-<version>-windows-x64.zip` from the [Releases](../../releases) page.
+2. Check it (optional): compare with `SHA256SUMS.txt` from the same release.
+   ```powershell
+   Get-FileHash .\PDF-Reada-<version>-windows-x64.zip -Algorithm SHA256
+   ```
+3. Unzip it somewhere permanent, e.g. `C:\Tools\PDF-Reada`, and run `pdf-reada.exe`. Keep `pdfium.dll` beside it.
+
+The exe is not code-signed yet, so Windows SmartScreen may warn about an unrecognised app the first time: choose **More info → Run anyway**.
+
+### Make it your default PDF app
+
+1. Right-click any PDF in File Explorer and choose **Open with → Choose another app**.
+2. Scroll down and choose **Choose an app on your PC** (Windows 10: **Look for another app on this PC**), then pick `pdf-reada.exe`.
+3. Click **Always**.
+
+Don't move the folder afterwards, or Windows loses track of it. To undo: Settings → Apps → Default apps → search for `.pdf`. The same steps ship in `README.txt` inside the zip.
+
+## Limits
+
+- It is a viewer, not an editor.
+- Print restrictions set inside a PDF are advisory and are read only for older encryption (RC4 / AES-128). For AES-256 files the setting can't be read, so printing is allowed.
+- Printing uses plain Windows GDI. It is intended to work with any printer driver, including "Microsoft Print to PDF", but it is newer than the rest of the app, so please report problems.
 
 ## Build
 
-Download a pdfium build from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) and place `pdfium.dll` (Windows) next to the executable, or point `PDFIUM_DYNAMIC_LIB_PATH` at the folder containing the library.
+Download a pdfium build from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) and put `pdfium.dll` next to the executable, or point `PDFIUM_DYNAMIC_LIB_PATH` at the folder containing the library.
 
 ```bash
 cargo run --release
@@ -32,23 +65,18 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## Releasing
 
-Every push builds the Windows package and its checksum (see the *Windows build* workflow). Pushing a version tag also publishes it as a GitHub Release, with `SHA256SUMS.txt` attached:
+Every push builds the Windows package and its checksum (the *Windows build* workflow). Pushing a version tag also publishes a GitHub Release with `SHA256SUMS.txt` attached:
 
 ```bash
-# 1. set `version` in Cargo.toml (e.g. 0.1.0), commit and push
-# 2. tag that commit and push the tag
+# set `version` in Cargo.toml (e.g. 0.1.0), commit and push, then:
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The tag must match the version in `Cargo.toml`, or the build fails. A tag with a suffix such as `v0.2.0-rc1` is published as a pre-release.
+The tag must match the version in `Cargo.toml`, or the build fails. A tag with a suffix such as `v0.2.0-rc1` becomes a pre-release.
 
-To check a download, compare its hash with `SHA256SUMS.txt`:
+## Licences
 
-```powershell
-Get-FileHash .\PDF-Reada-0.1.0-windows-x64.zip -Algorithm SHA256
-```
+PDF-Reada is [MIT](LICENSE) licensed.
 
-## License
-
-[MIT](LICENSE)
+It bundles the [pdfium](https://pdfium.googlesource.com/pdfium/) PDF engine (BSD-3-Clause / Apache-2.0, built by [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)) and uses Rust libraries listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The release zip includes all of these licences.

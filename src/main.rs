@@ -1,6 +1,7 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod pdf;
+mod print;
 
 use eframe::egui::{
     self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
@@ -124,6 +125,8 @@ enum Tool {
 
 struct Doc {
     doc: PdfDocument<'static>,
+    /// File name, shown in the title bar and given to the print spooler.
+    name: String,
     /// Page (width, height) in points, as pdfium reports them (before our view rotation).
     sizes: Vec<(f32, f32)>,
 }
@@ -144,6 +147,7 @@ enum MenuAction {
     Zoom(f32),
     FitWidth,
     Find,
+    Print,
 }
 
 enum Jump {
@@ -177,6 +181,8 @@ struct App {
     error: Option<String>,
     /// File passed on the command line (e.g. via "Open with"), opened on the first frame.
     startup: Option<PathBuf>,
+    print_job: Option<print::Job>,
+    want_print: bool,
 }
 
 impl App {
@@ -206,6 +212,8 @@ impl App {
             password: None,
             error: None,
             startup: std::env::args_os().nth(1).map(PathBuf::from),
+            print_job: None,
+            want_print: false,
         }
     }
 
@@ -222,7 +230,16 @@ impl App {
         });
         match loaded {
             Ok((doc, sizes)) if !sizes.is_empty() => {
-                self.doc = Some(Doc { doc, sizes });
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.print_job = None;
+                self.doc = Some(Doc {
+                    doc,
+                    sizes,
+                    name: name.clone(),
+                });
                 self.textures.clear();
                 self.affines.clear();
                 self.search.clear();
@@ -233,10 +250,6 @@ impl App {
                 self.current_page = 0;
                 self.password = None;
                 self.error = None;
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} — PDF-Reada")));
             }
             Ok(_) => self.error = Some("This PDF has no pages.".into()),
@@ -346,6 +359,58 @@ impl App {
             MenuAction::Zoom(f) => self.zoom_by(f),
             MenuAction::FitWidth => self.fit_width = true,
             MenuAction::Find => self.focus_search = true,
+            MenuAction::Print => self.want_print = true,
+        }
+    }
+
+    fn begin_print(&mut self, frame: &eframe::Frame) {
+        let Some(d) = &self.doc else { return };
+        self.error = None;
+        if !pdf::may_print(&d.doc) {
+            self.error = Some("This document's security settings do not allow printing.".into());
+            return;
+        }
+        match print::start(owner_window(frame), &d.name, d.sizes.len(), self.rotation) {
+            Ok(job) => self.print_job = job,
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Sends one page per frame, so the window stays responsive while printing.
+    fn print_step(&mut self, ctx: &egui::Context) {
+        let (Some(job), Some(d)) = (self.print_job.as_mut(), self.doc.as_ref()) else {
+            return;
+        };
+        match job.step(&d.doc, &d.sizes) {
+            Ok(false) => ctx.request_repaint(),
+            Ok(true) => self.print_job = None,
+            Err(e) => {
+                self.error = Some(e);
+                self.print_job = None;
+            }
+        }
+    }
+
+    fn print_progress(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.print_job else { return };
+        let (done, total) = job.progress();
+        let mut cancel = false;
+        egui::Window::new("Printing")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Printing page {} of {total}…",
+                    (done + 1).min(total)
+                ));
+                ui.add(
+                    egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(240.0),
+                );
+                cancel = ui.button("Cancel").clicked();
+            });
+        if cancel {
+            self.print_job = None; // dropping the job aborts it
         }
     }
 
@@ -361,9 +426,10 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let (open, find, fit, zoom_in, zoom_out, rot_left, rot_right) = ctx.input_mut(|i| {
+        let (open, print, find, fit, zoom_in, zoom_out, rot_left, rot_right) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::O),
+                i.consume_key(Modifiers::COMMAND, Key::P),
                 i.consume_key(Modifiers::COMMAND, Key::F),
                 i.consume_key(Modifiers::COMMAND, Key::Num0),
                 i.consume_key(Modifiers::COMMAND, Key::Equals)
@@ -375,6 +441,9 @@ impl App {
         });
         if open {
             self.pick_file(ctx);
+        }
+        if print && self.doc.is_some() {
+            self.want_print = true;
         }
         if find {
             self.focus_search = true;
@@ -441,6 +510,14 @@ impl App {
                 self.pick_file(ctx);
             }
             let n = self.page_count();
+            let can_print = n > 0 && self.print_job.is_none();
+            if ui
+                .add_enabled(can_print, egui::Button::new("Print…"))
+                .on_hover_text("Ctrl+P")
+                .clicked()
+            {
+                self.want_print = true;
+            }
             ui.add_enabled_ui(n > 0, |ui| {
                 ui.separator();
                 if ui.button("◀").on_hover_text("Previous page").clicked() {
@@ -802,6 +879,9 @@ impl App {
                 if item(ui, "Find…", "Ctrl+F", true) {
                     menu_action = Some(MenuAction::Find);
                 }
+                if item(ui, "Print…", "Ctrl+P", true) {
+                    menu_action = Some(MenuAction::Print);
+                }
                 if menu_action.is_some() {
                     ui.close_menu();
                 }
@@ -971,7 +1051,7 @@ fn rotate_button(ui: &mut egui::Ui, clockwise: bool, tooltip: &str) -> egui::Res
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(path) = self.startup.take() {
             self.open(ctx, path, None);
         }
@@ -980,6 +1060,10 @@ impl eframe::App for App {
             self.open(ctx, file, None);
         }
         self.handle_keys(ctx);
+        if std::mem::take(&mut self.want_print) {
+            self.begin_print(frame);
+        }
+        self.print_step(ctx);
         self.pump_search(ctx);
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ctx, ui));
@@ -987,7 +1071,23 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(Color32::from_gray(64)))
             .show(ctx, |ui| self.document_view(ctx, ui));
         self.password_dialog(ctx);
+        self.print_progress(ctx);
     }
+}
+
+/// The native window handle, so the print dialog opens on top of this window.
+#[cfg(windows)]
+fn owner_window(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn owner_window(_: &eframe::Frame) -> Option<isize> {
+    None
 }
 
 /// The window/taskbar icon: the largest image in the bundled .ico file.
