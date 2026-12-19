@@ -2,6 +2,7 @@
 
 mod pdf;
 mod print;
+mod style;
 
 use eframe::egui::{
     self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
@@ -433,7 +434,7 @@ impl App {
     fn tab_strip(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         const HEIGHT: f32 = 28.0;
         let v = ui.visuals().clone();
-        let strip = v.extreme_bg_color;
+        let strip = style::strip_fill(&v);
         let (mut show, mut close) = (None, None);
         let reveal = std::mem::take(&mut self.reveal_tab);
         ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
@@ -1368,7 +1369,7 @@ impl eframe::App for App {
         // The strip only appears once there is something to switch between.
         if self.tabs.len() > 1 {
             let frame = egui::Frame::new()
-                .fill(ctx.style().visuals.extreme_bg_color)
+                .fill(style::strip_fill(&ctx.style().visuals))
                 .inner_margin(egui::Margin {
                     left: 6,
                     right: 6,
@@ -1382,7 +1383,7 @@ impl eframe::App for App {
         }
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ctx, ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_gray(64)))
+            .frame(egui::Frame::NONE.fill(style::document_fill(&ctx.style().visuals)))
             .show(ctx, |ui| self.document_view(ctx, ui));
         self.password_dialog(ctx);
         self.print_progress(ctx);
@@ -1432,7 +1433,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "PDF-Reada",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(|cc| {
+            style::install(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
     )
 }
 
