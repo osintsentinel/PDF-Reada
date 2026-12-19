@@ -1,6 +1,11 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
-use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, Vec2};
+mod pdf;
+
+use eframe::egui::{
+    self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
+};
+use pdf::{Affine, CharPos, Match};
 use pdfium_render::prelude::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,27 +17,6 @@ const MARGIN: f32 = 12.0;
 const ACTUAL_SIZE: f32 = 96.0 / 72.0;
 /// Largest texture edge we are willing to create, in physical pixels.
 const MAX_TEXTURE_EDGE: f32 = 8192.0;
-
-fn bind_pdfium() -> Result<Pdfium, PdfiumError> {
-    // Look next to the executable first (the Windows release layout), then
-    // PDFIUM_DYNAMIC_LIB_PATH (dev/CI), then the system library path.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.to_path_buf());
-        }
-    }
-    if let Ok(dir) = std::env::var("PDFIUM_DYNAMIC_LIB_PATH") {
-        candidates.push(PathBuf::from(dir));
-    }
-    for dir in candidates {
-        let lib = Pdfium::pdfium_platform_library_name_at_path(&dir);
-        if let Ok(bindings) = Pdfium::bind_to_library(lib) {
-            return Ok(Pdfium::new(bindings));
-        }
-    }
-    Ok(Pdfium::new(Pdfium::bind_to_system_library()?))
-}
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -65,16 +49,23 @@ fn page_at(layout: &Layout, y: f32) -> usize {
         .saturating_sub(1)
 }
 
-// ---------------------------------------------------------------------------
-// Search
-// ---------------------------------------------------------------------------
-
-/// One search hit. Rects are in PDF points: (left, bottom, right, top),
-/// with the origin at the bottom-left of the page.
-struct Match {
+fn cached_affine(
+    cache: &mut HashMap<(usize, u8), Affine>,
+    doc: &PdfDocument,
     page: usize,
-    rects: Vec<[f32; 4]>,
+    rotation: u8,
+) -> Option<Affine> {
+    if let Some(a) = cache.get(&(page, rotation)) {
+        return Some(*a);
+    }
+    let a = pdf::page_affine(doc, page, rotation)?;
+    cache.insert((page, rotation), a);
+    Some(a)
 }
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct Search {
@@ -95,48 +86,53 @@ impl Search {
     }
 }
 
-fn find_matches(doc: &PdfDocument, page_index: usize, query: &str) -> Vec<Match> {
-    let mut out = Vec::new();
-    let Ok(page) = doc.pages().get(page_index as i32) else {
-        return out;
-    };
-    let Ok(text) = page.text() else { return out };
-    let Ok(search) = text.search(query, &PdfSearchOptions::new()) else {
-        return out;
-    };
-    for segments in search.iter(PdfSearchDirection::SearchForward) {
-        let rects: Vec<[f32; 4]> = segments
-            .iter()
-            .map(|s| {
-                let b = s.bounds();
-                [
-                    b.left().value,
-                    b.bottom().value,
-                    b.right().value,
-                    b.top().value,
-                ]
-            })
-            .collect();
-        if !rects.is_empty() {
-            out.push(Match {
-                page: page_index,
-                rects,
-            });
-        }
-    }
-    out
+#[derive(Clone, Copy)]
+struct Selection {
+    anchor: CharPos,
+    head: CharPos,
 }
 
-// ---------------------------------------------------------------------------
-// App
-// ---------------------------------------------------------------------------
+impl Selection {
+    fn ordered(&self) -> (CharPos, CharPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// The inclusive character range selected on `page`, if any.
+    fn range_on(&self, page: usize) -> Option<(usize, usize)> {
+        let (s, e) = self.ordered();
+        if page < s.0 || page > e.0 {
+            return None;
+        }
+        Some((
+            if page == s.0 { s.1 } else { 0 },
+            if page == e.0 { e.1 } else { usize::MAX },
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    /// Dragging scrolls the document.
+    Pan,
+    /// Dragging selects text.
+    Select,
+}
 
 struct Doc {
     doc: PdfDocument<'static>,
-    /// Page (width, height) in points.
+    /// Page (width, height) in points, as pdfium reports them (before our view rotation).
     sizes: Vec<(f32, f32)>,
-    max_width: f32,
-    max_height: f32,
+}
+
+struct PasswordPrompt {
+    path: PathBuf,
+    input: String,
+    wrong: bool,
+    focus: bool,
 }
 
 enum Jump {
@@ -152,13 +148,21 @@ struct App {
     scale: f32,
     last_scale: f32,
     fit_width: bool,
-    textures: HashMap<(usize, u32), egui::TextureHandle>,
+    /// View rotation in quarter turns clockwise.
+    rotation: u8,
+    tool: Tool,
+    textures: HashMap<(usize, u32, u8), egui::TextureHandle>,
+    affines: HashMap<(usize, u8), Affine>,
     jump: Option<Jump>,
     scroll_y: f32,
     viewport_h: f32,
     current_page: usize,
     search: Search,
     focus_search: bool,
+    selection: Option<Selection>,
+    /// Highlight rectangles per page for the current selection (PDF points).
+    selection_rects: HashMap<usize, Vec<[f32; 4]>>,
+    password: Option<PasswordPrompt>,
     error: Option<String>,
     /// File passed on the command line (e.g. via "Open with"), opened on the first frame.
     startup: Option<PathBuf>,
@@ -167,7 +171,7 @@ struct App {
 impl App {
     fn new() -> Self {
         // The library must outlive every document, so keep it for the whole run.
-        let pdfium = bind_pdfium()
+        let pdfium = pdf::bind_pdfium()
             .map(|p| &*Box::leak(Box::new(p)))
             .map_err(|e| format!("Could not load pdfium: {e}"));
         Self {
@@ -176,21 +180,27 @@ impl App {
             scale: ACTUAL_SIZE,
             last_scale: ACTUAL_SIZE,
             fit_width: true,
+            rotation: 0,
+            tool: Tool::Pan,
             textures: HashMap::new(),
+            affines: HashMap::new(),
             jump: None,
             scroll_y: 0.0,
             viewport_h: 0.0,
             current_page: 0,
             search: Search::default(),
             focus_search: false,
+            selection: None,
+            selection_rects: HashMap::new(),
+            password: None,
             error: None,
             startup: std::env::args_os().nth(1).map(PathBuf::from),
         }
     }
 
-    fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+    fn open(&mut self, ctx: &egui::Context, path: PathBuf, password: Option<&str>) {
         let Ok(pdfium) = self.pdfium else { return };
-        let loaded = pdfium.load_pdf_from_file(&path, None).and_then(|doc| {
+        let loaded = pdfium.load_pdf_from_file(&path, password).and_then(|doc| {
             let sizes = doc
                 .pages()
                 .page_sizes()?
@@ -201,18 +211,16 @@ impl App {
         });
         match loaded {
             Ok((doc, sizes)) if !sizes.is_empty() => {
-                let max_width = sizes.iter().map(|s| s.0).fold(1.0, f32::max);
-                let max_height = sizes.iter().map(|s| s.1).fold(1.0, f32::max);
-                self.doc = Some(Doc {
-                    doc,
-                    sizes,
-                    max_width,
-                    max_height,
-                });
+                self.doc = Some(Doc { doc, sizes });
                 self.textures.clear();
+                self.affines.clear();
                 self.search.clear();
+                self.selection = None;
+                self.selection_rects.clear();
+                self.rotation = 0;
                 self.jump = Some(Jump::Y(0.0));
                 self.current_page = 0;
+                self.password = None;
                 self.error = None;
                 let name = path
                     .file_name()
@@ -221,6 +229,14 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} — PDF-Reada")));
             }
             Ok(_) => self.error = Some("This PDF has no pages.".into()),
+            Err(e) if pdf::is_password_error(&e) => {
+                self.password = Some(PasswordPrompt {
+                    path,
+                    input: String::new(),
+                    wrong: password.is_some(),
+                    focus: true,
+                });
+            }
             Err(e) => self.error = Some(format!("Could not open PDF: {e}")),
         }
     }
@@ -230,13 +246,22 @@ impl App {
             .add_filter("PDF", &["pdf"])
             .pick_file()
         {
-            self.open(ctx, p);
+            self.open(ctx, p, None);
         }
     }
 
     fn zoom_by(&mut self, factor: f32) {
         self.fit_width = false;
         self.scale *= factor;
+    }
+
+    fn rotate(&mut self, quarter_turns: i8) {
+        if self.doc.is_none() {
+            return;
+        }
+        self.rotation = (self.rotation as i8 + quarter_turns).rem_euclid(4) as u8;
+        // Stay on the same page after the layout changes.
+        self.jump = Some(Jump::Page(self.current_page));
     }
 
     fn page_count(&self) -> usize {
@@ -277,7 +302,7 @@ impl App {
         }
         let started = Instant::now();
         while s.scanned < total && started.elapsed() < Duration::from_millis(8) {
-            let found = find_matches(&d.doc, s.scanned, &s.active);
+            let found = pdf::find_matches(&d.doc, s.scanned, &s.active);
             s.matches.extend(found);
             s.scanned += 1;
             if s.current.is_none() && !s.matches.is_empty() {
@@ -288,8 +313,26 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn selected_text(&self) -> Option<String> {
+        let (d, sel) = (self.doc.as_ref()?, self.selection?);
+        let (start, end) = sel.ordered();
+        let text = pdf::selection_text(&d.doc, start, end);
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn select_all(&mut self) {
+        let Some(d) = &self.doc else { return };
+        let last_page = d.sizes.len() - 1;
+        let last_char = pdf::char_count(&d.doc, last_page).saturating_sub(1);
+        self.selection = Some(Selection {
+            anchor: (0, 0),
+            head: (last_page, last_char),
+        });
+        self.selection_rects.clear();
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let (open, find, fit, zoom_in, zoom_out) = ctx.input_mut(|i| {
+        let (open, find, fit, zoom_in, zoom_out, rot_left, rot_right) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::O),
                 i.consume_key(Modifiers::COMMAND, Key::F),
@@ -297,6 +340,8 @@ impl App {
                 i.consume_key(Modifiers::COMMAND, Key::Equals)
                     || i.consume_key(Modifiers::COMMAND, Key::Plus),
                 i.consume_key(Modifiers::COMMAND, Key::Minus),
+                i.consume_key(Modifiers::COMMAND, Key::OpenBracket),
+                i.consume_key(Modifiers::COMMAND, Key::CloseBracket),
             )
         });
         if open {
@@ -314,30 +359,52 @@ impl App {
         if zoom_out {
             self.zoom_by(0.8);
         }
+        if rot_left {
+            self.rotate(-1);
+        }
+        if rot_right {
+            self.rotate(1);
+        }
         let zoom = ctx.input(|i| i.zoom_delta());
         if (zoom - 1.0).abs() > f32::EPSILON {
             self.zoom_by(zoom);
         }
-        if !ctx.wants_keyboard_input() {
-            let vh = self.viewport_h;
-            let y = self.scroll_y;
-            let (pgdn, pgup, home, end) = ctx.input(|i| {
-                (
-                    i.key_pressed(Key::PageDown) || i.key_pressed(Key::Space),
-                    i.key_pressed(Key::PageUp),
-                    i.key_pressed(Key::Home),
-                    i.key_pressed(Key::End),
-                )
-            });
-            if pgdn {
-                self.jump = Some(Jump::Y(y + vh * 0.9));
-            } else if pgup {
-                self.jump = Some(Jump::Y((y - vh * 0.9).max(0.0)));
-            } else if home {
-                self.jump = Some(Jump::Y(0.0));
-            } else if end {
-                self.jump = Some(Jump::Y(f32::MAX / 4.0));
+        // Everything below must not steal keys from a text field.
+        if ctx.wants_keyboard_input() || self.password.is_some() {
+            return;
+        }
+        let (copy, select_all, esc, pgdn, pgup, home, end) = ctx.input(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                i.modifiers.command && i.key_pressed(Key::A),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::PageDown) || i.key_pressed(Key::Space),
+                i.key_pressed(Key::PageUp),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+            )
+        });
+        if copy {
+            if let Some(text) = self.selected_text() {
+                ctx.copy_text(text);
             }
+        }
+        if select_all {
+            self.select_all();
+        }
+        if esc {
+            self.selection = None;
+            self.selection_rects.clear();
+        }
+        let (vh, y) = (self.viewport_h, self.scroll_y);
+        if pgdn {
+            self.jump = Some(Jump::Y(y + vh * 0.9));
+        } else if pgup {
+            self.jump = Some(Jump::Y((y - vh * 0.9).max(0.0)));
+        } else if home {
+            self.jump = Some(Jump::Y(0.0));
+        } else if end {
+            self.jump = Some(Jump::Y(f32::MAX / 4.0));
         }
     }
 
@@ -370,6 +437,28 @@ impl App {
                     .clicked()
                 {
                     self.fit_width = true;
+                }
+                ui.separator();
+                if rotate_button(ui, false, "Rotate left (Ctrl+[)").clicked() {
+                    self.rotate(-1);
+                }
+                if rotate_button(ui, true, "Rotate right (Ctrl+])").clicked() {
+                    self.rotate(1);
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(self.tool == Tool::Pan, "✋ Pan")
+                    .on_hover_text("Drag to scroll")
+                    .clicked()
+                {
+                    self.tool = Tool::Pan;
+                }
+                if ui
+                    .selectable_label(self.tool == Tool::Select, "Select text")
+                    .on_hover_text("Drag to select text, Ctrl+C to copy, Ctrl+A to select all")
+                    .clicked()
+                {
+                    self.tool = Tool::Select;
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -424,18 +513,59 @@ impl App {
         });
     }
 
-    fn render_page(
-        doc: &PdfDocument,
-        index: usize,
-        width_px: u32,
-    ) -> Result<egui::ColorImage, PdfiumError> {
-        let page = doc.pages().get(index as i32)?;
-        let img = page
-            .render_with_config(&PdfRenderConfig::new().set_target_width(width_px as i32))?
-            .as_image()?
-            .to_rgba8();
-        let size = [img.width() as usize, img.height() as usize];
-        Ok(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+    fn password_dialog(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &mut self.password else {
+            return;
+        };
+        let (mut submit, mut cancel) = (false, false);
+        let name = prompt
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        egui::Window::new("Password required")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "“{name}” is protected. Enter its password to open it."
+                ));
+                if prompt.wrong {
+                    ui.colored_label(Color32::LIGHT_RED, "That password was not correct.");
+                }
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut prompt.input)
+                        .password(true)
+                        .hint_text("Password")
+                        .desired_width(260.0),
+                );
+                if prompt.focus {
+                    r.request_focus();
+                    prompt.focus = false;
+                }
+                if r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Open").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.password = None;
+        } else if submit {
+            if let Some(p) = self.password.take() {
+                self.open(ctx, p.path, Some(&p.input));
+            }
+        }
     }
 
     fn document_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -454,28 +584,41 @@ impl App {
         };
 
         let ppp = ctx.pixels_per_point();
+        let rot = self.rotation;
         let avail_w = ui.available_width();
+
+        // Page sizes as displayed (a quarter turn swaps width and height).
+        let vsizes: Vec<(f32, f32)> = d
+            .sizes
+            .iter()
+            .map(|&(w, h)| if rot % 2 == 1 { (h, w) } else { (w, h) })
+            .collect();
+        let max_w = vsizes.iter().map(|s| s.0).fold(1.0, f32::max);
+        let max_h = vsizes.iter().map(|s| s.1).fold(1.0, f32::max);
 
         // Work out the scale: fit to the window width, or the user's zoom.
         if self.fit_width {
-            self.scale = (avail_w - 24.0 - 2.0 * MARGIN) / d.max_width;
+            self.scale = (avail_w - 24.0 - 2.0 * MARGIN) / max_w;
         }
-        let max_scale = MAX_TEXTURE_EDGE / ppp / d.max_width.max(d.max_height);
+        let max_scale = MAX_TEXTURE_EDGE / ppp / max_w.max(max_h);
         self.scale = self.scale.clamp(0.1, max_scale.max(0.1));
 
         // Keep the same place in the document when the scale changes.
-        if (self.scale - self.last_scale).abs() > 1e-4 && self.jump.is_none() {
-            self.jump = Some(Jump::Y(self.scroll_y * self.scale / self.last_scale));
-        }
         if (self.scale - self.last_scale).abs() > 1e-4 {
+            if self.jump.is_none() {
+                self.jump = Some(Jump::Y(self.scroll_y * self.scale / self.last_scale));
+            }
             // The toolbar was drawn with the old value; redraw so the % label catches up.
             ctx.request_repaint();
         }
         self.last_scale = self.scale;
         let scale = self.scale;
 
-        let lay = layout(&d.sizes, scale);
-        let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
+        let lay = layout(&vsizes, scale);
+        let affines = &mut self.affines;
+        let mut area = egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .drag_to_scroll(false);
         if let Some(jump) = self.jump.take() {
             let y = match jump {
                 Jump::Y(y) => y,
@@ -484,10 +627,14 @@ impl App {
                     .search
                     .matches
                     .get(m)
-                    .map(|hit| {
-                        let page_h = d.sizes[hit.page].1;
-                        let top = hit.rects.iter().map(|r| r[3]).fold(0.0, f32::max);
-                        lay.tops[hit.page] + (page_h - top) * scale - self.viewport_h / 3.0
+                    .and_then(|hit| {
+                        let aff = cached_affine(affines, &d.doc, hit.page, rot)?;
+                        let top = hit
+                            .rects
+                            .iter()
+                            .map(|r| aff.rect_to_view(*r).0[1])
+                            .fold(f32::MAX, f32::min);
+                        Some(lay.tops[hit.page] + top * scale - self.viewport_h / 3.0)
                     })
                     .unwrap_or(self.scroll_y),
             };
@@ -497,21 +644,100 @@ impl App {
         let mut rendered_this_frame = 0;
         let mut missing = false;
         let mut visible = (usize::MAX, 0usize);
+        let tool = self.tool;
         let current_hit = self.search.current;
         let matches = &self.search.matches;
         let textures = &mut self.textures;
+        let selection = &mut self.selection;
+        let selection_rects = &mut self.selection_rects;
 
         let out = area.show_viewport(ui, |ui, viewport| {
-            let content_w = (d.max_width * scale + 2.0 * MARGIN).max(viewport.width());
-            let (content, _) = ui
-                .allocate_exact_size(Vec2::new(content_w, lay.total_height), egui::Sense::hover());
+            let content_w = (max_w * scale + 2.0 * MARGIN).max(viewport.width());
+            let (content, resp) = ui.allocate_exact_size(
+                Vec2::new(content_w, lay.total_height),
+                Sense::click_and_drag(),
+            );
             let painter = ui.painter();
+            let page_rect = |i: usize| -> Rect {
+                let (w, h) = (vsizes[i].0 * scale, vsizes[i].1 * scale);
+                Rect::from_min_size(
+                    content.min + Vec2::new((content_w - w) / 2.0, lay.tops[i]),
+                    Vec2::new(w, h),
+                )
+            };
+            // Which character is under a screen position?
+            let hit_test =
+                |affines: &mut HashMap<(usize, u8), Affine>, pos: Pos2| -> Option<CharPos> {
+                    let i = page_at(&lay, pos.y - content.min.y);
+                    let r = page_rect(i);
+                    let aff = cached_affine(affines, &d.doc, i, rot)?;
+                    let p = aff.to_pdf([(pos.x - r.min.x) / scale, (pos.y - r.min.y) / scale]);
+                    pdf::char_at(&d.doc, i, p).map(|c| (i, c))
+                };
+
+            // Dragging: pan the document, or select text. Middle-drag always pans.
+            let pan = resp.dragged_by(PointerButton::Middle)
+                || (tool == Tool::Pan && resp.dragged_by(PointerButton::Primary));
+            if pan {
+                ui.scroll_with_delta_animation(
+                    resp.drag_delta(),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            if resp.hovered() || resp.dragged() {
+                ctx.set_cursor_icon(match (pan, tool) {
+                    (true, _) => CursorIcon::Grabbing,
+                    (false, Tool::Pan) => CursorIcon::Grab,
+                    (false, Tool::Select) => CursorIcon::Text,
+                });
+            }
+            if tool == Tool::Select {
+                if resp.drag_started_by(PointerButton::Primary) {
+                    let origin = ui.input(|i| i.pointer.press_origin());
+                    if let Some(c) = origin.and_then(|pos| hit_test(affines, pos)) {
+                        *selection = Some(Selection { anchor: c, head: c });
+                        selection_rects.clear();
+                    }
+                } else if resp.dragged_by(PointerButton::Primary) {
+                    if let (Some(sel), Some(pos)) =
+                        (selection.as_mut(), resp.interact_pointer_pos())
+                    {
+                        if let Some(c) = hit_test(affines, pos) {
+                            if c != sel.head {
+                                sel.head = c;
+                                selection_rects.clear();
+                            }
+                        }
+                        // Scroll while dragging past the top or bottom edge.
+                        let clip = ui.clip_rect();
+                        let edge = 28.0;
+                        let speed = if pos.y < clip.top() + edge {
+                            ((clip.top() + edge - pos.y) * 0.5).min(30.0)
+                        } else if pos.y > clip.bottom() - edge {
+                            -((pos.y - (clip.bottom() - edge)) * 0.5).min(30.0)
+                        } else {
+                            0.0
+                        };
+                        if speed != 0.0 {
+                            ui.scroll_with_delta_animation(
+                                Vec2::new(0.0, speed),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                            ctx.request_repaint();
+                        }
+                    }
+                } else if resp.clicked() {
+                    *selection = None;
+                    selection_rects.clear();
+                }
+            }
+            let sel_now = *selection;
 
             // Render the visible pages plus roughly half a screen either side.
             let lo = viewport.min.y - viewport.height() * 0.5;
             let hi = viewport.max.y + viewport.height() * 0.5;
-            for (i, &(pw, ph)) in d.sizes.iter().enumerate() {
-                let (w, h) = (pw * scale, ph * scale);
+            for (i, page_size) in vsizes.iter().enumerate() {
+                let h = page_size.1 * scale;
                 let top = lay.tops[i];
                 if top + h < lo {
                     continue;
@@ -519,31 +745,29 @@ impl App {
                 if top > hi {
                     break;
                 }
-                let on_screen = top + h >= viewport.min.y && top <= viewport.max.y;
-                if on_screen {
+                if top + h >= viewport.min.y && top <= viewport.max.y {
                     visible.0 = visible.0.min(i);
                     visible.1 = visible.1.max(i);
                 }
-                let x = (content_w - w) / 2.0;
-                let page_rect =
-                    Rect::from_min_size(content.min + Vec2::new(x, top), Vec2::new(w, h));
-
+                let rect = page_rect(i);
                 painter.rect_filled(
-                    page_rect.translate(Vec2::new(2.0, 2.0)),
+                    rect.translate(Vec2::new(2.0, 2.0)),
                     0.0,
                     Color32::from_black_alpha(70),
                 );
-                painter.rect_filled(page_rect, 0.0, Color32::WHITE);
+                painter.rect_filled(rect, 0.0, Color32::WHITE);
 
-                let width_px = (w * ppp).round().max(1.0) as u32;
-                let key = (i, width_px);
+                let width_px = (rect.width() * ppp).round().max(1.0) as u32;
+                let key = (i, width_px, rot);
                 if !textures.contains_key(&key) && rendered_this_frame < 2 {
-                    if let Ok(img) = Self::render_page(&d.doc, i, width_px) {
+                    if let Ok(img) = pdf::render_page(&d.doc, i, width_px, rot) {
+                        let size = [img.width() as usize, img.height() as usize];
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
                         textures.insert(
                             key,
                             ctx.load_texture(
-                                format!("page-{i}-{width_px}"),
-                                img,
+                                format!("page-{i}-{width_px}-{rot}"),
+                                image,
                                 Default::default(),
                             ),
                         );
@@ -554,12 +778,37 @@ impl App {
                     Some(tex) => {
                         painter.image(
                             tex.id(),
-                            page_rect,
+                            rect,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
                     }
                     None => missing = true,
+                }
+
+                let Some(aff) = cached_affine(affines, &d.doc, i, rot) else {
+                    continue;
+                };
+                let to_screen = |r: &[f32; 4]| -> Rect {
+                    let (mn, mx) = aff.rect_to_view(*r);
+                    Rect::from_min_max(
+                        rect.min + Vec2::new(mn[0] * scale, mn[1] * scale),
+                        rect.min + Vec2::new(mx[0] * scale, mx[1] * scale),
+                    )
+                };
+
+                // Selection highlight.
+                if let Some((from, to)) = sel_now.and_then(|s| s.range_on(i)) {
+                    let rects = selection_rects
+                        .entry(i)
+                        .or_insert_with(|| pdf::selection_rects(&d.doc, i, from, to));
+                    for r in rects.iter() {
+                        painter.rect_filled(
+                            to_screen(r),
+                            0.0,
+                            Color32::from_rgba_unmultiplied(51, 132, 255, 90),
+                        );
+                    }
                 }
 
                 // Search highlights for this page.
@@ -569,16 +818,13 @@ impl App {
                     .take_while(|m| m.page == i)
                     .enumerate()
                 {
-                    let is_current = current_hit == Some(first + offset);
-                    let color = if is_current {
+                    let color = if current_hit == Some(first + offset) {
                         Color32::from_rgba_unmultiplied(255, 140, 0, 150)
                     } else {
                         Color32::from_rgba_unmultiplied(255, 230, 0, 110)
                     };
                     for r in &hit.rects {
-                        let min = page_rect.min + Vec2::new(r[0] * scale, (ph - r[3]) * scale);
-                        let max = page_rect.min + Vec2::new(r[2] * scale, (ph - r[1]) * scale);
-                        painter.rect_filled(Rect::from_min_max(min, max), 1.0, color);
+                        painter.rect_filled(to_screen(r), 1.0, color);
                     }
                 }
             }
@@ -591,13 +837,14 @@ impl App {
         if missing {
             ctx.request_repaint();
         }
-        // Drop textures that are far from view or at an outdated zoom level.
+        // Drop textures that are far from view or at an outdated zoom level or rotation.
         if self.textures.len() > 12 && visible.0 != usize::MAX {
             let (a, b) = (visible.0.saturating_sub(4), visible.1 + 4);
-            self.textures.retain(|&(page, width), _| {
+            self.textures.retain(|&(page, width, r), _| {
                 page >= a
                     && page <= b
-                    && d.sizes
+                    && r == rot
+                    && vsizes
                         .get(page)
                         .is_some_and(|s| width == (s.0 * scale * ppp).round().max(1.0) as u32)
             });
@@ -605,14 +852,54 @@ impl App {
     }
 }
 
+/// A button showing a circular arrow, clockwise or anticlockwise.
+fn rotate_button(ui: &mut egui::Ui, clockwise: bool, tooltip: &str) -> egui::Response {
+    let size = Vec2::new(28.0, ui.spacing().interact_size.y);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let stroke = Stroke::new(1.6_f32, visuals.fg_stroke.color);
+        let (center, radius) = (rect.center(), 6.5_f32);
+        // A 270° arc ending near the top, with an arrow head at the end.
+        let dir = if clockwise { 1.0_f32 } else { -1.0 };
+        let end = if clockwise { -45.0_f32 } else { -135.0 }.to_radians();
+        let start = end - dir * 270.0_f32.to_radians();
+        let at = |a: f32| center + Vec2::new(a.cos(), a.sin()) * radius;
+        let arc: Vec<Pos2> = (0..=24)
+            .map(|k| at(start + (end - start) * k as f32 / 24.0))
+            .collect();
+        ui.painter().add(egui::Shape::line(arc, stroke));
+        let tangent = Vec2::new(-end.sin(), end.cos()) * dir;
+        let radial = Vec2::new(end.cos(), end.sin());
+        let tip_base = at(end);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                tip_base + tangent * 5.5,
+                tip_base + radial * 3.8,
+                tip_base - radial * 3.8,
+            ],
+            visuals.fg_stroke.color,
+            Stroke::NONE,
+        ));
+    }
+    resp.on_hover_text(tooltip)
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(path) = self.startup.take() {
-            self.open(ctx, path);
+            self.open(ctx, path, None);
         }
         if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
         {
-            self.open(ctx, file);
+            self.open(ctx, file, None);
         }
         self.handle_keys(ctx);
         self.pump_search(ctx);
@@ -621,6 +908,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(64)))
             .show(ctx, |ui| self.document_view(ctx, ui));
+        self.password_dialog(ctx);
     }
 }
 
@@ -642,55 +930,6 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
 
-    fn make_pdf(pages: &[&str]) -> (&'static Pdfium, PathBuf) {
-        let pdfium: &'static Pdfium = Box::leak(Box::new(bind_pdfium().expect("pdfium not found")));
-        let mut doc = pdfium.create_new_pdf().unwrap();
-        let font = doc.fonts_mut().helvetica();
-        for (n, text) in pages.iter().enumerate() {
-            let mut page = doc
-                .pages_mut()
-                .create_page_at_end(PdfPagePaperSize::a4())
-                .unwrap();
-            page.objects_mut()
-                .create_text_object(
-                    PdfPoints::new(72.0),
-                    PdfPoints::new(700.0),
-                    *text,
-                    font,
-                    PdfPoints::new(18.0),
-                )
-                .unwrap();
-            let _ = n;
-        }
-        let path = std::env::temp_dir().join(format!("pdf-reada-test-{}.pdf", pages.len()));
-        doc.save_to_file(&path).unwrap();
-        (pdfium, path)
-    }
-
-    #[test]
-    fn renders_a_generated_pdf() {
-        let (pdfium, path) = make_pdf(&["Hello"]);
-        let loaded = pdfium.load_pdf_from_file(&path, None).unwrap();
-        assert_eq!(loaded.pages().len(), 1);
-        let img = App::render_page(&loaded, 0, 400).unwrap();
-        assert_eq!(img.size[0], 400);
-    }
-
-    #[test]
-    fn finds_text_case_insensitively_and_reports_geometry() {
-        let (pdfium, path) = make_pdf(&["Alpha beta", "gamma BETA delta"]);
-        let doc = pdfium.load_pdf_from_file(&path, None).unwrap();
-        let mut hits = find_matches(&doc, 0, "beta");
-        hits.extend(find_matches(&doc, 1, "beta"));
-        assert_eq!(hits.len(), 2);
-        assert_eq!((hits[0].page, hits[1].page), (0, 1));
-        let r = hits[0].rects[0];
-        // Near the 72pt left margin, around y = 700 on an A4 page.
-        assert!(r[0] > 72.0 && r[2] > r[0] && r[3] > r[1], "{r:?}");
-        assert!(r[1] > 650.0 && r[3] < 760.0, "{r:?}");
-        assert!(find_matches(&doc, 0, "zzz").is_empty());
-    }
-
     #[test]
     fn layout_places_pages_in_order_and_finds_current_page() {
         let sizes = vec![(600.0, 800.0); 3];
@@ -700,5 +939,19 @@ mod tests {
         assert_eq!(page_at(&l, 0.0), 0);
         assert_eq!(page_at(&l, 900.0), 1);
         assert_eq!(page_at(&l, 99999.0), 2);
+    }
+
+    #[test]
+    fn selection_ranges_cover_whole_middle_pages() {
+        let sel = Selection {
+            anchor: (3, 5),
+            head: (1, 2),
+        };
+        assert_eq!(sel.ordered(), ((1, 2), (3, 5)));
+        assert_eq!(sel.range_on(0), None);
+        assert_eq!(sel.range_on(1), Some((2, usize::MAX)));
+        assert_eq!(sel.range_on(2), Some((0, usize::MAX)));
+        assert_eq!(sel.range_on(3), Some((0, 5)));
+        assert_eq!(sel.range_on(4), None);
     }
 }
