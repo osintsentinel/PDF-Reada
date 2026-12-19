@@ -21,7 +21,8 @@ It does one thing: open a PDF and let you read, search, copy and print it.
 - Password-protected PDFs: you are asked for the password when you open one
 - Zoom with `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl`+mouse wheel; `Ctrl+0` fits the width
 - Right-click menu: Scroll / Select text, Copy, Select all, Rotate, Zoom, Fit width, Find, Print
-- Open with `Ctrl+O`, drag and drop, or `pdf-reada.exe file.pdf`
+- **Tabs**: open several PDFs at once. The tab strip appears when two or more are open. Each tab keeps its own page, zoom, rotation and search. `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+W` or the × (or a middle-click) closes one
+- Open with `Ctrl+O` (pick several at once), drag and drop, or `pdf-reada.exe a.pdf b.pdf`
 
 ## Install
 

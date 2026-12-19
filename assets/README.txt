@@ -10,6 +10,7 @@ Double-click pdf-reada.exe. There is nothing to install and it needs no admin ri
 Keep pdfium.dll in the same folder as the .exe - the viewer can't start without it.
 
 Open a PDF with Ctrl+O, by dragging it onto the window, or from File Explorer (below).
+Each PDF opens in its own tab; click the x on a tab (or press Ctrl+W) to close it.
 
 
 MAKE IT YOUR DEFAULT PDF VIEWER
@@ -37,6 +38,7 @@ KEYS AND MOUSE
 Ctrl+O  Open            Ctrl+P  Print           Ctrl+F  Find (Enter / Shift+Enter: next / previous)
 Ctrl+C  Copy selection  Ctrl+A  Select all      Esc     Clear selection
 Ctrl+[  Rotate left     Ctrl+]  Rotate right    Ctrl+0  Fit width
+Ctrl+W  Close tab       Ctrl+Tab / Ctrl+Shift+Tab  Next / previous tab
 Ctrl +/-  or Ctrl+mouse wheel  Zoom             Page Up / Page Down / Home / End  Move around
 
 Right-click anywhere on the page for a menu. Choose "Scroll" (drag the page to scroll) or

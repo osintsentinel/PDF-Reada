@@ -9,7 +9,7 @@ use eframe::egui::{
 use pdf::{Affine, CharPos, Match};
 use pdfium_render::prelude::*;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Gap between pages and around the document, in points (logical pixels).
@@ -131,6 +131,41 @@ struct Doc {
     sizes: Vec<(f32, f32)>,
 }
 
+/// An open document that isn't on screen. The one on screen keeps its state in `App`'s
+/// fields; switching tabs swaps the two. Rendered pages aren't kept, so background tabs
+/// only cost their pdfium document, and they re-render when you come back.
+struct Tab {
+    doc: Doc,
+    scale: f32,
+    fit_width: bool,
+    rotation: u8,
+    scroll_y: f32,
+    current_page: usize,
+    search: Search,
+    selection: Option<Selection>,
+}
+
+/// One entry in the tab strip.
+struct TabSlot {
+    path: PathBuf,
+    name: String,
+    /// `None` for the tab on screen.
+    stored: Option<Tab>,
+}
+
+/// Which tab is shown after closing tab `closed` (of `len_before` tabs, `active` shown):
+/// the same one if it survives, otherwise the neighbour that slides into its place.
+fn active_after_close(active: usize, closed: usize, len_before: usize) -> Option<usize> {
+    let len = len_before.checked_sub(1).filter(|&n| n > 0)?;
+    Some(if closed < active {
+        active - 1
+    } else if closed == active {
+        closed.min(len - 1)
+    } else {
+        active
+    })
+}
+
 struct PasswordPrompt {
     path: PathBuf,
     input: String,
@@ -159,6 +194,10 @@ enum Jump {
 struct App {
     pdfium: Result<&'static Pdfium, String>,
     doc: Option<Doc>,
+    tabs: Vec<TabSlot>,
+    active: usize,
+    /// Set when the active tab changed, so the strip scrolls it into view.
+    reveal_tab: bool,
     /// Logical pixels per PDF point.
     scale: f32,
     last_scale: f32,
@@ -180,7 +219,7 @@ struct App {
     password: Option<PasswordPrompt>,
     error: Option<String>,
     /// File passed on the command line (e.g. via "Open with"), opened on the first frame.
-    startup: Option<PathBuf>,
+    startup: Vec<PathBuf>,
     print_job: Option<print::Job>,
     want_print: bool,
 }
@@ -191,9 +230,16 @@ impl App {
         let pdfium = pdf::bind_pdfium()
             .map(|p| &*Box::leak(Box::new(p)))
             .map_err(|e| format!("Could not load pdfium: {e}"));
+        Self::with_pdfium(pdfium)
+    }
+
+    fn with_pdfium(pdfium: Result<&'static Pdfium, String>) -> Self {
         Self {
             pdfium,
             doc: None,
+            tabs: Vec::new(),
+            active: 0,
+            reveal_tab: false,
             scale: ACTUAL_SIZE,
             last_scale: ACTUAL_SIZE,
             fit_width: true,
@@ -211,7 +257,7 @@ impl App {
             selection_rects: HashMap::new(),
             password: None,
             error: None,
-            startup: std::env::args_os().nth(1).map(PathBuf::from),
+            startup: std::env::args_os().skip(1).map(PathBuf::from).collect(),
             print_job: None,
             want_print: false,
         }
@@ -219,6 +265,16 @@ impl App {
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf, password: Option<&str>) {
         let Ok(pdfium) = self.pdfium else { return };
+        // Already open? Just show that tab.
+        let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        if let Some(i) = self.tabs.iter().position(|t| same(&t.path, &path)) {
+            self.password = None;
+            self.switch_to(ctx, i);
+            return;
+        }
         let loaded = pdfium.load_pdf_from_file(&path, password).and_then(|doc| {
             let sizes = doc
                 .pages()
@@ -234,23 +290,28 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.print_job = None;
-                self.doc = Some(Doc {
-                    doc,
-                    sizes,
+                self.park_active();
+                self.tabs.push(TabSlot {
+                    path,
                     name: name.clone(),
+                    stored: None,
                 });
-                self.textures.clear();
-                self.affines.clear();
-                self.search.clear();
-                self.selection = None;
-                self.selection_rects.clear();
-                self.rotation = 0;
-                self.jump = Some(Jump::Y(0.0));
-                self.current_page = 0;
+                self.active = self.tabs.len() - 1;
+                self.reveal_tab = true;
+                self.show(
+                    ctx,
+                    Tab {
+                        doc: Doc { doc, sizes, name },
+                        scale: ACTUAL_SIZE,
+                        fit_width: true,
+                        rotation: 0,
+                        scroll_y: 0.0,
+                        current_page: 0,
+                        search: Search::default(),
+                        selection: None,
+                    },
+                );
                 self.password = None;
-                self.error = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} — PDF-Reada")));
             }
             Ok(_) => self.error = Some("This PDF has no pages.".into()),
             Err(e) if pdf::is_password_error(&e) => {
@@ -266,11 +327,149 @@ impl App {
     }
 
     fn pick_file(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new()
+        if let Some(files) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
-            .pick_file()
+            .pick_files()
         {
-            self.open(ctx, p, None);
+            for p in files {
+                self.open(ctx, p, None);
+            }
+        }
+    }
+
+    /// Moves the tab on screen into its slot, leaving the view empty.
+    fn park_active(&mut self) {
+        self.print_job = None; // a print job reads the document, so it ends with the view
+        self.textures.clear();
+        self.affines.clear();
+        self.selection_rects.clear();
+        let Some(doc) = self.doc.take() else { return };
+        let tab = Tab {
+            doc,
+            scale: self.scale,
+            fit_width: self.fit_width,
+            rotation: self.rotation,
+            scroll_y: self.scroll_y,
+            current_page: self.current_page,
+            search: std::mem::take(&mut self.search),
+            selection: self.selection.take(),
+        };
+        if let Some(slot) = self.tabs.get_mut(self.active) {
+            slot.stored = Some(tab);
+        }
+    }
+
+    /// Puts `tab` on screen.
+    fn show(&mut self, ctx: &egui::Context, tab: Tab) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "{} — PDF-Reada",
+            tab.doc.name
+        )));
+        self.scale = tab.scale;
+        self.last_scale = tab.scale;
+        self.fit_width = tab.fit_width;
+        self.rotation = tab.rotation;
+        self.scroll_y = tab.scroll_y;
+        self.current_page = tab.current_page;
+        self.search = tab.search;
+        self.selection = tab.selection;
+        self.selection_rects.clear();
+        self.jump = Some(Jump::Y(tab.scroll_y));
+        self.doc = Some(tab.doc);
+        self.error = None;
+    }
+
+    fn switch_to(&mut self, ctx: &egui::Context, index: usize) {
+        if index == self.active || index >= self.tabs.len() {
+            return;
+        }
+        self.park_active();
+        self.active = index;
+        self.reveal_tab = true;
+        if let Some(tab) = self.tabs[index].stored.take() {
+            self.show(ctx, tab);
+        }
+    }
+
+    fn close_tab(&mut self, ctx: &egui::Context, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let next = active_after_close(self.active, index, self.tabs.len());
+        if index == self.active {
+            self.park_active();
+        }
+        self.tabs.remove(index);
+        let Some(next) = next else {
+            self.active = 0;
+            self.jump = None;
+            self.search = Search::default();
+            self.selection = None;
+            self.rotation = 0;
+            self.current_page = 0;
+            self.scroll_y = 0.0;
+            self.error = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("PDF-Reada".into()));
+            return;
+        };
+        self.active = next;
+        self.reveal_tab = true;
+        if let Some(tab) = self.tabs[next].stored.take() {
+            self.show(ctx, tab);
+        }
+    }
+
+    /// Show the tab `step` places along (wrapping round).
+    fn cycle_tab(&mut self, ctx: &egui::Context, step: isize) {
+        let n = self.tabs.len() as isize;
+        if n > 1 {
+            let next = (self.active as isize + step).rem_euclid(n) as usize;
+            self.switch_to(ctx, next);
+        }
+    }
+
+    fn tab_strip(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let (mut show, mut close) = (None, None);
+        let reveal = std::mem::take(&mut self.reveal_tab);
+        egui::ScrollArea::horizontal()
+            .id_salt("tabs")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, t) in self.tabs.iter().enumerate() {
+                        let current = i == self.active;
+                        let label = if t.name.chars().count() > 26 {
+                            let head: String = t.name.chars().take(25).collect();
+                            format!("{head}…")
+                        } else {
+                            t.name.clone()
+                        };
+                        let r = ui
+                            .selectable_label(current, label)
+                            .on_hover_text(t.path.display().to_string());
+                        if current && reveal {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
+                            show = Some(i);
+                        }
+                        if r.middle_clicked() {
+                            close = Some(i);
+                        }
+                        let x = ui
+                            .add(egui::Button::new("×").small().frame(false))
+                            .on_hover_text("Close (Ctrl+W)");
+                        if x.clicked() {
+                            close = Some(i);
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+        if let Some(i) = close {
+            self.close_tab(ctx, i);
+        } else if let Some(i) = show {
+            self.switch_to(ctx, i);
         }
     }
 
@@ -426,6 +625,22 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Shift+Tab first, so Ctrl+Shift+Tab isn't taken for Ctrl+Tab.
+        let (prev_tab, next_tab, close_tab) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::COMMAND, Key::Tab),
+                i.consume_key(Modifiers::COMMAND, Key::W),
+            )
+        });
+        if prev_tab {
+            self.cycle_tab(ctx, -1);
+        } else if next_tab {
+            self.cycle_tab(ctx, 1);
+        }
+        if close_tab {
+            self.close_tab(ctx, self.active);
+        }
         let (open, print, find, fit, zoom_in, zoom_out, rot_left, rot_right) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::O),
@@ -1052,11 +1267,17 @@ fn rotate_button(ui: &mut egui::Ui, clockwise: bool, tooltip: &str) -> egui::Res
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let Some(path) = self.startup.take() {
+        for path in std::mem::take(&mut self.startup) {
             self.open(ctx, path, None);
         }
-        if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
-        {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for file in dropped {
             self.open(ctx, file, None);
         }
         self.handle_keys(ctx);
@@ -1066,6 +1287,10 @@ impl eframe::App for App {
         self.print_step(ctx);
         self.pump_search(ctx);
 
+        // The strip only appears once there is something to switch between.
+        if self.tabs.len() > 1 {
+            egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_strip(ctx, ui));
+        }
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ctx, ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(64)))
@@ -1160,5 +1385,80 @@ mod tests {
         assert_eq!(sel.range_on(2), Some((0, usize::MAX)));
         assert_eq!(sel.range_on(3), Some((0, 5)));
         assert_eq!(sel.range_on(4), None);
+    }
+
+    #[test]
+    fn closing_a_tab_picks_the_neighbour() {
+        // (active, closed, tabs before) -> tab shown afterwards
+        assert_eq!(active_after_close(0, 0, 1), None);
+        assert_eq!(active_after_close(1, 1, 3), Some(1)); // the next one slides in
+        assert_eq!(active_after_close(2, 2, 3), Some(1)); // last tab: step back
+        assert_eq!(active_after_close(2, 0, 3), Some(1)); // same document, new index
+        assert_eq!(active_after_close(0, 2, 3), Some(0)); // unaffected
+        assert_eq!(active_after_close(1, 2, 3), Some(1));
+    }
+
+    #[test]
+    fn tabs_open_switch_keep_their_place_and_close() {
+        let s = pdf::tests::session();
+        let a = pdf::tests::make_pdf(s.pdfium, "tabs-a.pdf", &[&["alpha"], &["alpha 2"]]);
+        let b = pdf::tests::make_pdf(s.pdfium, "tabs-b.pdf", &[&["bravo"]]);
+        let c = pdf::tests::make_pdf(s.pdfium, "tabs-c.pdf", &[&["charlie"], &["c2"], &["c3"]]);
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        let name = |app: &App| app.doc.as_ref().map(|d| d.name.clone());
+
+        app.open(&ctx, a.clone(), None);
+        app.open(&ctx, b.clone(), None);
+        app.open(&ctx, c.clone(), None);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(name(&app).as_deref(), Some("pdf-reada-tabs-c.pdf.pdf"));
+        assert_eq!(app.page_count(), 3);
+
+        // Opening a file that is already open shows its tab instead of adding another.
+        app.open(&ctx, a.clone(), None);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(name(&app).as_deref(), Some("pdf-reada-tabs-a.pdf.pdf"));
+
+        // Each tab keeps its own rotation, zoom, search and page.
+        app.rotate(1);
+        app.zoom_by(2.0);
+        app.search.input = "alpha".into();
+        app.current_page = 1;
+        app.scroll_y = 321.0;
+        let zoomed = app.scale;
+        app.switch_to(&ctx, 1);
+        assert_eq!(name(&app).as_deref(), Some("pdf-reada-tabs-b.pdf.pdf"));
+        assert_eq!((app.rotation, app.fit_width), (0, true));
+        assert!(app.search.input.is_empty());
+        assert!(app.textures.is_empty());
+        app.switch_to(&ctx, 0);
+        assert_eq!(app.rotation, 1);
+        assert!(!app.fit_width);
+        assert_eq!(app.scale, zoomed);
+        assert_eq!(app.search.input, "alpha");
+        assert_eq!(app.current_page, 1);
+        assert!(matches!(app.jump, Some(Jump::Y(y)) if y == 321.0));
+
+        // Ctrl+Tab order wraps round.
+        app.cycle_tab(&ctx, -1);
+        assert_eq!(name(&app).as_deref(), Some("pdf-reada-tabs-c.pdf.pdf"));
+        app.cycle_tab(&ctx, 1);
+        assert_eq!(name(&app).as_deref(), Some("pdf-reada-tabs-a.pdf.pdf"));
+
+        // Closing a background tab leaves the one on screen alone.
+        app.close_tab(&ctx, 2);
+        assert_eq!((app.tabs.len(), app.active), (2, 0));
+        assert_eq!(name(&app).as_deref(), Some("pdf-reada-tabs-a.pdf.pdf"));
+        // Closing the active one shows its neighbour; closing the last empties the view.
+        app.close_tab(&ctx, 0);
+        assert_eq!(name(&app).as_deref(), Some("pdf-reada-tabs-b.pdf.pdf"));
+        app.close_tab(&ctx, 0);
+        assert!(app.doc.is_none() && app.tabs.is_empty());
+        assert_eq!(app.page_count(), 0);
+        // ...and it still works afterwards.
+        app.open(&ctx, b, None);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.rotation, 0);
     }
 }
