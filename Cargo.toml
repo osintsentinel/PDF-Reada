@@ -11,4 +11,7 @@ publish = false
 eframe = "0.31"
 pdfium-render = "0.9"
 rfd = "0.15"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["ico"] }
+
+[build-dependencies]
+winresource = "0.1"

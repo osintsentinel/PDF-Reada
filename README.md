@@ -5,9 +5,10 @@ An open source PDF viewer for Windows, written in Rust with [egui](https://githu
 Features:
 
 - Continuous scrolling through the whole document, fitted to the window width and centred (also when maximised)
-- **Pan** tool (default): drag the page to scroll. Middle-mouse drag always scrolls
+- **Scroll** tool (default): drag the page to scroll. Middle-mouse drag always scrolls
 - **Select text** tool: drag to select across lines and pages, `Ctrl+C` to copy, `Ctrl+A` to select all, `Esc` to clear
 - Text search with highlighting (case-insensitive): `Ctrl+F`, `Enter` / `Shift+Enter` for next / previous
+- Right-click menu: switch Scroll / Select text, Copy, Select all, Rotate, Zoom, Find
 - Rotate the view left or right with the toolbar arrows, or `Ctrl+[` / `Ctrl+]`
 - Password-protected PDFs: you are asked for the password when you open one
 - Zoom: `Ctrl+Plus` / `Ctrl+Minus`, `Ctrl`+mouse wheel, `Ctrl+0` to fit width

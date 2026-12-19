@@ -117,7 +117,7 @@ impl Selection {
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     /// Dragging scrolls the document.
-    Pan,
+    Scroll,
     /// Dragging selects text.
     Select,
 }
@@ -133,6 +133,17 @@ struct PasswordPrompt {
     input: String,
     wrong: bool,
     focus: bool,
+}
+
+/// Things the right-click menu can ask for.
+enum MenuAction {
+    SetTool(Tool),
+    Rotate(i8),
+    Copy,
+    SelectAll,
+    Zoom(f32),
+    FitWidth,
+    Find,
 }
 
 enum Jump {
@@ -181,7 +192,7 @@ impl App {
             last_scale: ACTUAL_SIZE,
             fit_width: true,
             rotation: 0,
-            tool: Tool::Pan,
+            tool: Tool::Scroll,
             textures: HashMap::new(),
             affines: HashMap::new(),
             jump: None,
@@ -320,6 +331,24 @@ impl App {
         (!text.is_empty()).then_some(text)
     }
 
+    fn copy_selection(&self, ctx: &egui::Context) {
+        if let Some(text) = self.selected_text() {
+            ctx.copy_text(text);
+        }
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::SetTool(t) => self.tool = t,
+            MenuAction::Rotate(n) => self.rotate(n),
+            MenuAction::Copy => self.copy_selection(ctx),
+            MenuAction::SelectAll => self.select_all(),
+            MenuAction::Zoom(f) => self.zoom_by(f),
+            MenuAction::FitWidth => self.fit_width = true,
+            MenuAction::Find => self.focus_search = true,
+        }
+    }
+
     fn select_all(&mut self) {
         let Some(d) = &self.doc else { return };
         let last_page = d.sizes.len() - 1;
@@ -385,9 +414,7 @@ impl App {
             )
         });
         if copy {
-            if let Some(text) = self.selected_text() {
-                ctx.copy_text(text);
-            }
+            self.copy_selection(ctx);
         }
         if select_all {
             self.select_all();
@@ -447,11 +474,11 @@ impl App {
                 }
                 ui.separator();
                 if ui
-                    .selectable_label(self.tool == Tool::Pan, "✋ Pan")
+                    .selectable_label(self.tool == Tool::Scroll, "✋ Scroll")
                     .on_hover_text("Drag to scroll")
                     .clicked()
                 {
-                    self.tool = Tool::Pan;
+                    self.tool = Tool::Scroll;
                 }
                 if ui
                     .selectable_label(self.tool == Tool::Select, "Select text")
@@ -641,6 +668,7 @@ impl App {
             area = area.vertical_scroll_offset(y.max(0.0));
         }
 
+        let mut menu_action: Option<MenuAction> = None;
         let mut rendered_this_frame = 0;
         let mut missing = false;
         let mut visible = (usize::MAX, 0usize);
@@ -677,7 +705,7 @@ impl App {
 
             // Dragging: pan the document, or select text. Middle-drag always pans.
             let pan = resp.dragged_by(PointerButton::Middle)
-                || (tool == Tool::Pan && resp.dragged_by(PointerButton::Primary));
+                || (tool == Tool::Scroll && resp.dragged_by(PointerButton::Primary));
             if pan {
                 ui.scroll_with_delta_animation(
                     resp.drag_delta(),
@@ -687,7 +715,7 @@ impl App {
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(match (pan, tool) {
                     (true, _) => CursorIcon::Grabbing,
-                    (false, Tool::Pan) => CursorIcon::Grab,
+                    (false, Tool::Scroll) => CursorIcon::Grab,
                     (false, Tool::Select) => CursorIcon::Text,
                 });
             }
@@ -732,6 +760,52 @@ impl App {
                 }
             }
             let sel_now = *selection;
+
+            // Right-click menu.
+            let has_selection = sel_now.is_some();
+            resp.context_menu(|ui| {
+                if ui.radio(tool == Tool::Scroll, "Scroll").clicked() {
+                    menu_action = Some(MenuAction::SetTool(Tool::Scroll));
+                }
+                if ui.radio(tool == Tool::Select, "Select text").clicked() {
+                    menu_action = Some(MenuAction::SetTool(Tool::Select));
+                }
+                ui.separator();
+                let item = |ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool| {
+                    ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut))
+                        .clicked()
+                };
+                if item(ui, "Copy", "Ctrl+C", has_selection) {
+                    menu_action = Some(MenuAction::Copy);
+                }
+                if item(ui, "Select all", "Ctrl+A", true) {
+                    menu_action = Some(MenuAction::SelectAll);
+                }
+                ui.separator();
+                if item(ui, "Rotate left", "Ctrl+[", true) {
+                    menu_action = Some(MenuAction::Rotate(-1));
+                }
+                if item(ui, "Rotate right", "Ctrl+]", true) {
+                    menu_action = Some(MenuAction::Rotate(1));
+                }
+                ui.separator();
+                if item(ui, "Zoom in", "Ctrl++", true) {
+                    menu_action = Some(MenuAction::Zoom(1.25));
+                }
+                if item(ui, "Zoom out", "Ctrl+−", true) {
+                    menu_action = Some(MenuAction::Zoom(0.8));
+                }
+                if item(ui, "Fit width", "Ctrl+0", true) {
+                    menu_action = Some(MenuAction::FitWidth);
+                }
+                ui.separator();
+                if item(ui, "Find…", "Ctrl+F", true) {
+                    menu_action = Some(MenuAction::Find);
+                }
+                if menu_action.is_some() {
+                    ui.close_menu();
+                }
+            });
 
             // Render the visible pages plus roughly half a screen either side.
             let lo = viewport.min.y - viewport.height() * 0.5;
@@ -849,6 +923,10 @@ impl App {
                         .is_some_and(|s| width == (s.0 * scale * ppp).round().max(1.0) as u32)
             });
         }
+        if let Some(action) = menu_action {
+            self.apply(ctx, action);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -912,11 +990,29 @@ impl eframe::App for App {
     }
 }
 
+/// The window/taskbar icon: the largest image in the bundled .ico file.
+fn window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.ico");
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Ico)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1100.0, 900.0])
+        .with_min_inner_size([480.0, 320.0]);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 900.0])
-            .with_min_inner_size([480.0, 320.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -939,6 +1035,17 @@ mod tests {
         assert_eq!(page_at(&l, 0.0), 0);
         assert_eq!(page_at(&l, 900.0), 1);
         assert_eq!(page_at(&l, 99999.0), 2);
+    }
+
+    #[test]
+    fn window_icon_uses_the_largest_size_in_the_ico() {
+        let icon = window_icon().expect("assets/icon.ico decodes");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(
+            icon.rgba.chunks(4).any(|px| px[3] == 0),
+            "keeps transparency"
+        );
     }
 
     #[test]
