@@ -21,4 +21,4 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## License
 
-Not chosen yet. Add a `LICENSE` file before accepting contributions.
+[MIT](LICENSE)
