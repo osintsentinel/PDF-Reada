@@ -495,9 +495,9 @@ impl App {
                             painter.rect_filled(accent, 1.0, v.selection.bg_fill);
                         } else {
                             let mix = if resp.hovered() || x.hovered() {
-                                0.7
+                                0.9
                             } else {
-                                0.4
+                                0.6
                             };
                             painter.rect_filled(
                                 rect.with_min_y(rect.min.y + 4.0),
