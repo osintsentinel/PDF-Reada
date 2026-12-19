@@ -1,0 +1,7 @@
+[advisories]
+# quick-xml 0.30 is only reached through eframe -> egui-winit -> accesskit_winit ->
+# accesskit_unix -> atspi/zbus (Linux screen-reader support). `cargo tree -i quick-xml
+# --target x86_64-pc-windows-msvc` prints nothing, so the Windows build never contains it.
+# Both are denial-of-service bugs in XML parsing. Drop these entries once eframe moves to
+# a release that no longer depends on it.
+ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]

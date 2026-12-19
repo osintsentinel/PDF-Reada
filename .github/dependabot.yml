@@ -1,0 +1,21 @@
+# Weekly pull requests for newer crates and newer workflow actions.
+# (Security fixes for known-vulnerable crates are separate: turn on
+# "Dependabot security updates" in the repository's security settings.)
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      rust-crates:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

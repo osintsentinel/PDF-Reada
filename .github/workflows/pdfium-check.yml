@@ -1,0 +1,68 @@
+name: pdfium up to date?
+
+# pdfium parses files from strangers, so it is the part of PDF-Reada that matters most for
+# security. The release zip bundles whatever pdfium-binaries build was newest when it was
+# made. Every week this compares that with the newest build and opens an issue if a newer
+# one exists (and closes it again once a release has caught up).
+on:
+  schedule:
+    - cron: "41 4 * * 2"
+  push:
+    paths: [.github/workflows/pdfium-check.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Compare pdfium versions
+        run: |
+          set -euo pipefail
+
+          # Newest pdfium build. Its tag looks like "chromium/7123"; the number is the build.
+          latest_tag=$(gh api repos/bblanchon/pdfium-binaries/releases/latest --jq .tag_name)
+          latest=${latest_tag##*/}
+          [[ "$latest" =~ ^[0-9]+$ ]] || { echo "::error::Unexpected pdfium-binaries tag: $latest_tag"; exit 1; }
+
+          # The one in our latest release: VERSION.txt is packed beside the licences.
+          mkdir rel
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir rel
+          ours_tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          ours=$(python3 - <<'PY'
+          import glob, re, zipfile
+          z = zipfile.ZipFile(glob.glob("rel/*.zip")[0])
+          name = next((n for n in z.namelist() if n.replace("\\", "/").endswith("licenses/pdfium/VERSION.txt")), None)
+          if name is None:
+              raise SystemExit("VERSION.txt not found in the release zip")
+          m = re.search(r"^BUILD=(\d+)", z.read(name).decode(), re.M)
+          if not m:
+              raise SystemExit("no BUILD= line in VERSION.txt")
+          print(m.group(1))
+          PY
+          )
+          echo "Latest pdfium-binaries build: $latest; in release $ours_tag: $ours"
+          echo "::notice title=pdfium::Release $ours_tag bundles build $ours; newest is $latest"
+
+          title="Newer pdfium available"
+          existing=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+
+          if (( latest > ours )); then
+            body="The latest release ($ours_tag) bundles pdfium build **$ours**, but pdfium-binaries now has build **$latest** ($latest_tag). Newer pdfium builds carry security fixes.
+
+          To ship it: bump \`version\` in \`Cargo.toml\`, push to \`main\`, then tag and push \`v<version>\`. The build downloads the newest pdfium automatically.
+
+          _Opened by the weekly pdfium check._"
+            if [ -z "$existing" ]; then
+              gh issue create --title "$title" --body "$body"
+            else
+              gh issue edit "$existing" --body "$body"
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --comment "Release $ours_tag bundles build $ours, which is current."
+          fi
