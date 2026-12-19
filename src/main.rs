@@ -428,41 +428,119 @@ impl App {
         }
     }
 
+    /// Browser-style tabs: the one on screen is joined to the toolbar below it, the others
+    /// sit back in the darker strip. Drawn by hand so it needs nothing beyond egui.
     fn tab_strip(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        const HEIGHT: f32 = 28.0;
+        let v = ui.visuals().clone();
+        let strip = v.extreme_bg_color;
         let (mut show, mut close) = (None, None);
         let reveal = std::mem::take(&mut self.reveal_tab);
+        ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
         egui::ScrollArea::horizontal()
             .id_salt("tabs")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
+                // The mouse wheel scrolls a strip that has run out of room.
+                if ui.ui_contains_pointer() {
+                    let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+                    ui.scroll_with_delta(Vec2::new(dy, 0.0));
+                }
                 ui.horizontal(|ui| {
                     for (i, t) in self.tabs.iter().enumerate() {
                         let current = i == self.active;
-                        let label = if t.name.chars().count() > 26 {
-                            let head: String = t.name.chars().take(25).collect();
-                            format!("{head}…")
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let color = if current {
+                            v.strong_text_color()
                         } else {
-                            t.name.clone()
+                            v.weak_text_color()
                         };
-                        let r = ui
-                            .selectable_label(current, label)
-                            .on_hover_text(t.path.display().to_string());
+                        let natural = ui
+                            .fonts(|f| f.layout_no_wrap(t.name.clone(), font.clone(), color))
+                            .size()
+                            .x;
+                        let width = (natural + 44.0).clamp(110.0, 220.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::click());
+                        let close_rect = Rect::from_center_size(
+                            Pos2::new(rect.right() - 15.0, rect.center().y + 1.0),
+                            Vec2::splat(18.0),
+                        );
+                        let x =
+                            ui.interact(close_rect, ui.id().with(("tab-close", i)), Sense::click());
+                        let resp = resp.on_hover_text(t.path.display().to_string());
                         if current && reveal {
-                            r.scroll_to_me(None);
+                            resp.scroll_to_me(None);
                         }
-                        if r.clicked() {
+                        if resp.clicked() {
                             show = Some(i);
                         }
-                        if r.middle_clicked() {
+                        if resp.middle_clicked() || x.clicked() {
                             close = Some(i);
                         }
-                        let x = ui
-                            .add(egui::Button::new("×").small().frame(false))
-                            .on_hover_text("Close (Ctrl+W)");
-                        if x.clicked() {
-                            close = Some(i);
+
+                        let top = egui::CornerRadius {
+                            nw: 7,
+                            ne: 7,
+                            sw: 0,
+                            se: 0,
+                        };
+                        let painter = ui.painter();
+                        if current {
+                            painter.rect_filled(rect, top, v.panel_fill);
+                            let accent = Rect::from_min_max(
+                                rect.min + Vec2::new(7.0, 0.0),
+                                Pos2::new(rect.max.x - 7.0, rect.min.y + 2.0),
+                            );
+                            painter.rect_filled(accent, 1.0, v.selection.bg_fill);
+                        } else {
+                            let mix = if resp.hovered() || x.hovered() {
+                                0.7
+                            } else {
+                                0.4
+                            };
+                            painter.rect_filled(
+                                rect.with_min_y(rect.min.y + 4.0),
+                                top,
+                                strip.lerp_to_gamma(v.panel_fill, mix),
+                            );
                         }
-                        ui.add_space(6.0);
+                        let mut job =
+                            egui::text::LayoutJob::simple_singleline(t.name.clone(), font, color);
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: width - 40.0,
+                            max_rows: 1,
+                            break_anywhere: true,
+                            overflow_character: Some('…'),
+                        };
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        let text_y = rect.center().y + if current { 1.0 } else { 3.0 };
+                        let pos = Pos2::new(rect.left() + 12.0, text_y - galley.size().y / 2.0);
+                        let painter = ui.painter();
+                        painter.galley(pos, galley, color);
+                        if x.hovered() {
+                            painter.circle_filled(
+                                close_rect.center(),
+                                9.0,
+                                v.widgets.hovered.bg_fill,
+                            );
+                        }
+                        let ink = if current || x.hovered() {
+                            v.strong_text_color()
+                        } else {
+                            v.weak_text_color()
+                        };
+                        let c = close_rect.center();
+                        let stroke = egui::Stroke::new(1.4_f32, ink);
+                        painter.line_segment(
+                            [c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [c + Vec2::new(-3.5, 3.5), c + Vec2::new(3.5, -3.5)],
+                            stroke,
+                        );
+                        x.on_hover_text("Close (Ctrl+W)");
                     }
                 });
             });
@@ -1289,7 +1367,18 @@ impl eframe::App for App {
 
         // The strip only appears once there is something to switch between.
         if self.tabs.len() > 1 {
-            egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_strip(ctx, ui));
+            let frame = egui::Frame::new()
+                .fill(ctx.style().visuals.extreme_bg_color)
+                .inner_margin(egui::Margin {
+                    left: 6,
+                    right: 6,
+                    top: 4,
+                    bottom: 0,
+                });
+            egui::TopBottomPanel::top("tabs")
+                .frame(frame)
+                .show_separator_line(false)
+                .show(ctx, |ui| self.tab_strip(ctx, ui));
         }
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ctx, ui));
         egui::CentralPanel::default()
