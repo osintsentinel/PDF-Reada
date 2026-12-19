@@ -1,6 +1,6 @@
 [package]
 name = "pdf-reada"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Open source PDF viewer for Windows"
 license = "MIT"
