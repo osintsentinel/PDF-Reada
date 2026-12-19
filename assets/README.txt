@@ -1,7 +1,7 @@
 PDF-Reada
 =========
 A small, open source PDF viewer for Windows.
-Source code and updates: https://github.com/osintsentinel/PDF-Reada
+Source code and updates: https://github.com/osintsentinel/PDF-Reada-viewer
 
 
 RUN IT
