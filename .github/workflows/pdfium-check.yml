@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }} # there is no checkout, so tell gh which repository
     steps:
       - name: Compare pdfium versions
         run: |
