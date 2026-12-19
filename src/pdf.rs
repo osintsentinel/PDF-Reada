@@ -295,6 +295,130 @@ pub fn selection_text(doc: &PdfDocument, start: CharPos, end: CharPos) -> String
     out
 }
 
+// ---------------------------------------------------------------------------
+// Links and the document outline
+// ---------------------------------------------------------------------------
+
+/// Where a link or an outline entry leads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// A page, and optionally a height on it (PDF points, from the bottom of the page)
+    /// that should land at the top of the window.
+    Page { page: usize, y: Option<f32> },
+    /// A web or mail address that passed [`safe_url`].
+    Url(String),
+}
+
+/// A clickable area on a page. The rect is in PDF points: (left, bottom, right, top).
+pub struct Link {
+    pub rect: [f32; 4],
+    pub target: Target,
+}
+
+/// One line of the outline (the "bookmarks" or table of contents).
+pub struct OutlineItem {
+    pub title: String,
+    pub target: Option<Target>,
+    pub children: Vec<OutlineItem>,
+}
+
+/// A PDF can ask a viewer to open anything, so only ordinary web and mail links are passed
+/// on to Windows. `file:`, `javascript:`, program launches and the like are ignored.
+pub fn safe_url(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    let lower = uri.to_ascii_lowercase();
+    let allowed = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme));
+    let clean = uri.len() <= 2048 && uri.chars().all(|c| !c.is_control() && c != ' ');
+    (allowed && clean).then(|| uri.to_string())
+}
+
+fn destination_target(dest: &PdfDestination) -> Option<Target> {
+    let page = usize::try_from(dest.page_index().ok()?).ok()?;
+    let y = match dest.view_settings() {
+        Ok(PdfDestinationViewSettings::SpecificCoordinatesAndZoom(_, y, _))
+        | Ok(PdfDestinationViewSettings::FitPageHorizontallyToWindow(y))
+        | Ok(PdfDestinationViewSettings::FitBoundsHorizontallyToWindow(y)) => y.map(|v| v.value),
+        _ => None,
+    };
+    Some(Target::Page { page, y })
+}
+
+fn action_target(action: &PdfAction) -> Option<Target> {
+    if let Some(local) = action.as_local_destination_action() {
+        return destination_target(&local.destination().ok()?);
+    }
+    if let Some(uri) = action.as_uri_action() {
+        return safe_url(&uri.uri().ok()?).map(Target::Url);
+    }
+    None
+}
+
+/// Every link on a page that goes somewhere we can follow.
+pub fn page_links(doc: &PdfDocument, index: usize) -> Vec<Link> {
+    let Ok(page) = doc.pages().get(index as i32) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for link in page.links().iter() {
+        let target = match link.action() {
+            Some(action) => action_target(&action),
+            None => link.destination().and_then(|d| destination_target(&d)),
+        };
+        let (Some(target), Ok(r)) = (target, link.rect()) else {
+            continue;
+        };
+        let (l, b, rt, t) = (
+            r.left().value,
+            r.bottom().value,
+            r.right().value,
+            r.top().value,
+        );
+        out.push(Link {
+            rect: [l.min(rt), b.min(t), l.max(rt), b.max(t)],
+            target,
+        });
+    }
+    out
+}
+
+/// The document's outline as a tree. Capped so a hostile file can't make it huge.
+pub fn outline(doc: &PdfDocument) -> Vec<OutlineItem> {
+    const MAX_ITEMS: usize = 5000;
+    const MAX_DEPTH: usize = 12;
+
+    fn level(first: Option<PdfBookmark>, depth: usize, budget: &mut usize) -> Vec<OutlineItem> {
+        let mut items = Vec::new();
+        let mut next = first;
+        while let Some(b) = next {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            let target = match b.action() {
+                Some(action) => action_target(&action),
+                None => b.destination().and_then(|d| destination_target(&d)),
+            };
+            let children = if depth < MAX_DEPTH {
+                level(b.first_child(), depth + 1, budget)
+            } else {
+                Vec::new()
+            };
+            items.push(OutlineItem {
+                title: b.title().unwrap_or_default().trim().to_string(),
+                target,
+                children,
+            });
+            next = b.next_sibling();
+        }
+        items
+    }
+
+    let mut budget = MAX_ITEMS;
+    level(doc.bookmarks().root(), 0, &mut budget)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -491,6 +615,80 @@ pub mod tests {
         let text = selection_text(&doc, (0, 0), (1, last));
         assert!(text.starts_with("one"), "{text:?}");
         assert!(text.trim_end().ends_with("two"), "{text:?}");
+    }
+
+    #[test]
+    fn only_ordinary_links_are_followed() {
+        assert_eq!(
+            safe_url("https://example.com/a?b=1").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(
+            safe_url("HTTP://EXAMPLE.COM").as_deref(),
+            Some("HTTP://EXAMPLE.COM")
+        );
+        assert_eq!(
+            safe_url(" mailto:me@example.com ").as_deref(),
+            Some("mailto:me@example.com")
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\System32\\cmd.exe",
+            "ftp://example.com",
+            "https://exa mple.com",
+            "https://example.com/\nnext",
+            "",
+        ] {
+            assert_eq!(safe_url(bad), None, "{bad:?} should be refused");
+        }
+        assert_eq!(
+            safe_url(&format!("https://example.com/{}", "a".repeat(3000))),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_links_and_the_outline() {
+        let s = session();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/links.pdf");
+        let doc = s.pdfium.load_pdf_from_file(&path, None).unwrap();
+
+        // Page 1 has a web link, a link to page 3 and a `javascript:` link that is dropped.
+        let links = page_links(&doc, 0);
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links[0].target,
+            Target::Url("https://example.com/docs".into())
+        );
+        assert_eq!(links[0].rect, [72.0, 695.0, 250.0, 715.0]);
+        assert!(matches!(links[1].target, Target::Page { page: 2, .. }));
+        assert!(page_links(&doc, 1).is_empty());
+        assert!(page_links(&doc, 99).is_empty());
+
+        let tree = outline(&doc);
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].title, "Chapter 1");
+        assert!(matches!(tree[0].target, Some(Target::Page { page: 0, .. })));
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].title, "Section 1.1");
+        // That entry points 500 points up page 2.
+        assert_eq!(
+            tree[0].children[0].target,
+            Some(Target::Page {
+                page: 1,
+                y: Some(500.0)
+            })
+        );
+        assert_eq!(tree[1].title, "Chapter 2");
+        assert!(tree[1].children.is_empty());
+
+        // Documents without an outline or links are simply empty.
+        let plain = make_pdf(s.pdfium, "plain", &[&["x"]]);
+        let doc = s.pdfium.load_pdf_from_file(&plain, None).unwrap();
+        assert!(outline(&doc).is_empty());
+        assert!(page_links(&doc, 0).is_empty());
     }
 
     #[test]

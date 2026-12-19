@@ -130,6 +130,8 @@ struct Doc {
     name: String,
     /// Page (width, height) in points, as pdfium reports them (before our view rotation).
     sizes: Vec<(f32, f32)>,
+    /// The table of contents, empty if the file has none.
+    outline: Vec<pdf::OutlineItem>,
 }
 
 /// An open document that isn't on screen. The one on screen keeps its state in `App`'s
@@ -139,6 +141,7 @@ struct Tab {
     doc: Doc,
     scale: f32,
     fit_width: bool,
+    fit_page: bool,
     rotation: u8,
     scroll_y: f32,
     current_page: usize,
@@ -167,6 +170,61 @@ fn active_after_close(active: usize, closed: usize, len_before: usize) -> Option
     })
 }
 
+/// The "Go to page" box.
+struct GoTo {
+    input: String,
+    wrong: bool,
+    focus: bool,
+}
+
+/// Turns what was typed in the "Go to page" box into a zero-based page index.
+fn parse_page(input: &str, page_count: usize) -> Option<usize> {
+    let n: usize = input.trim().parse().ok()?;
+    (1..=page_count).contains(&n).then(|| n - 1)
+}
+
+/// The link containing a point (PDF points on the page), if any.
+fn link_at(links: &[pdf::Link], p: [f32; 2]) -> Option<&pdf::Link> {
+    links
+        .iter()
+        .find(|l| p[0] >= l.rect[0] && p[0] <= l.rect[2] && p[1] >= l.rect[1] && p[1] <= l.rect[3])
+}
+
+/// Opens a web or mail link in the default program. Only called with [`pdf::safe_url`] output.
+#[cfg(windows)]
+fn open_url(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, target) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute reports success with any value above 32.
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("Windows could not open that link.".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn open_url(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the link: {e}"))
+}
+
 struct PasswordPrompt {
     path: PathBuf,
     input: String,
@@ -182,12 +240,20 @@ enum MenuAction {
     SelectAll,
     Zoom(f32),
     FitWidth,
+    FitPage,
+    ActualSize,
+    GoToPage,
     Find,
     Print,
 }
 
 enum Jump {
     Page(usize),
+    /// A link or outline target: a page and, if given, a height on it (PDF points).
+    Dest {
+        page: usize,
+        y: Option<f32>,
+    },
     Match(usize),
     Y(f32),
 }
@@ -203,12 +269,18 @@ struct App {
     scale: f32,
     last_scale: f32,
     fit_width: bool,
+    /// Zoom so a whole page fits the window.
+    fit_page: bool,
     /// View rotation in quarter turns clockwise.
     rotation: u8,
     tool: Tool,
     textures: HashMap<(usize, u32, u8), egui::TextureHandle>,
     affines: HashMap<(usize, u8), Affine>,
     jump: Option<Jump>,
+    /// Clickable areas per page for the tab on screen, loaded when first pointed at.
+    links: HashMap<usize, Vec<pdf::Link>>,
+    show_outline: bool,
+    goto: Option<GoTo>,
     scroll_y: f32,
     viewport_h: f32,
     current_page: usize,
@@ -244,11 +316,15 @@ impl App {
             scale: ACTUAL_SIZE,
             last_scale: ACTUAL_SIZE,
             fit_width: true,
+            fit_page: false,
             rotation: 0,
             tool: Tool::Scroll,
             textures: HashMap::new(),
             affines: HashMap::new(),
             jump: None,
+            links: HashMap::new(),
+            show_outline: false,
+            goto: None,
             scroll_y: 0.0,
             viewport_h: 0.0,
             current_page: 0,
@@ -302,9 +378,15 @@ impl App {
                 self.show(
                     ctx,
                     Tab {
-                        doc: Doc { doc, sizes, name },
+                        doc: Doc {
+                            outline: pdf::outline(&doc),
+                            doc,
+                            sizes,
+                            name,
+                        },
                         scale: ACTUAL_SIZE,
                         fit_width: true,
+                        fit_page: false,
                         rotation: 0,
                         scroll_y: 0.0,
                         current_page: 0,
@@ -343,12 +425,15 @@ impl App {
         self.print_job = None; // a print job reads the document, so it ends with the view
         self.textures.clear();
         self.affines.clear();
+        self.links.clear();
         self.selection_rects.clear();
+        self.goto = None;
         let Some(doc) = self.doc.take() else { return };
         let tab = Tab {
             doc,
             scale: self.scale,
             fit_width: self.fit_width,
+            fit_page: self.fit_page,
             rotation: self.rotation,
             scroll_y: self.scroll_y,
             current_page: self.current_page,
@@ -369,6 +454,7 @@ impl App {
         self.scale = tab.scale;
         self.last_scale = tab.scale;
         self.fit_width = tab.fit_width;
+        self.fit_page = tab.fit_page;
         self.rotation = tab.rotation;
         self.scroll_y = tab.scroll_y;
         self.current_page = tab.current_page;
@@ -554,7 +640,39 @@ impl App {
 
     fn zoom_by(&mut self, factor: f32) {
         self.fit_width = false;
+        self.fit_page = false;
         self.scale *= factor;
+    }
+
+    /// Chooses how the zoom follows the window: to its width, to a whole page, or neither.
+    fn set_fit(&mut self, width: bool, page: bool) {
+        self.fit_width = width;
+        self.fit_page = page;
+        if page {
+            // Land on the top of the page being read.
+            self.jump = Some(Jump::Page(self.current_page));
+        }
+    }
+
+    fn actual_size(&mut self) {
+        self.set_fit(false, false);
+        self.scale = ACTUAL_SIZE;
+        self.jump = Some(Jump::Page(self.current_page));
+    }
+
+    /// Goes where a link or outline entry points.
+    fn follow(&mut self, target: pdf::Target) {
+        match target {
+            pdf::Target::Page { page, y } if page < self.page_count() => {
+                self.jump = Some(Jump::Dest { page, y });
+            }
+            pdf::Target::Page { .. } => {}
+            pdf::Target::Url(url) => {
+                if let Err(e) = open_url(&url) {
+                    self.error = Some(e);
+                }
+            }
+        }
     }
 
     fn rotate(&mut self, quarter_turns: i8) {
@@ -635,7 +753,10 @@ impl App {
             MenuAction::Copy => self.copy_selection(ctx),
             MenuAction::SelectAll => self.select_all(),
             MenuAction::Zoom(f) => self.zoom_by(f),
-            MenuAction::FitWidth => self.fit_width = true,
+            MenuAction::FitWidth => self.set_fit(true, false),
+            MenuAction::FitPage => self.set_fit(false, true),
+            MenuAction::ActualSize => self.actual_size(),
+            MenuAction::GoToPage => self.open_goto(),
             MenuAction::Find => self.focus_search = true,
             MenuAction::Print => self.want_print = true,
         }
@@ -720,6 +841,14 @@ impl App {
         if close_tab {
             self.close_tab(ctx, self.active);
         }
+        let (actual, fit_page, goto, contents) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::Num1),
+                i.consume_key(Modifiers::COMMAND, Key::Num2),
+                i.consume_key(Modifiers::COMMAND, Key::G),
+                i.consume_key(Modifiers::COMMAND, Key::B),
+            )
+        });
         let (open, print, find, fit, zoom_in, zoom_out, rot_left, rot_right) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::O),
@@ -743,7 +872,19 @@ impl App {
             self.focus_search = true;
         }
         if fit {
-            self.fit_width = true;
+            self.set_fit(true, false);
+        }
+        if actual {
+            self.actual_size();
+        }
+        if fit_page {
+            self.set_fit(false, true);
+        }
+        if goto {
+            self.open_goto();
+        }
+        if contents {
+            self.show_outline = !self.show_outline;
         }
         if zoom_in {
             self.zoom_by(1.25);
@@ -812,12 +953,31 @@ impl App {
             {
                 self.want_print = true;
             }
+            let has_outline = self.doc.as_ref().is_some_and(|d| !d.outline.is_empty());
+            ui.add_enabled_ui(has_outline, |ui| {
+                if ui
+                    .selectable_label(self.show_outline && has_outline, "Contents")
+                    .on_hover_text("Table of contents (Ctrl+B)")
+                    .clicked()
+                {
+                    self.show_outline = !self.show_outline;
+                }
+            });
             ui.add_enabled_ui(n > 0, |ui| {
                 ui.separator();
                 if ui.button("◀").on_hover_text("Previous page").clicked() {
                     self.jump = Some(Jump::Page(self.current_page.saturating_sub(1)));
                 }
-                ui.label(format!("{} / {}", self.current_page + 1, n.max(1)));
+                if ui
+                    .add(
+                        egui::Button::new(format!("{} / {}", self.current_page + 1, n.max(1)))
+                            .frame(false),
+                    )
+                    .on_hover_text("Go to page (Ctrl+G)")
+                    .clicked()
+                {
+                    self.open_goto();
+                }
                 if ui.button("▶").on_hover_text("Next page").clicked() {
                     self.jump = Some(Jump::Page((self.current_page + 1).min(n.saturating_sub(1))));
                 }
@@ -834,7 +994,7 @@ impl App {
                     .on_hover_text("Ctrl+0")
                     .clicked()
                 {
-                    self.fit_width = true;
+                    self.set_fit(true, false);
                 }
                 ui.separator();
                 if rotate_button(ui, false, "Rotate left (Ctrl+[)").clicked() {
@@ -997,6 +1157,10 @@ impl App {
         // Work out the scale: fit to the window width, or the user's zoom.
         if self.fit_width {
             self.scale = (avail_w - 24.0 - 2.0 * MARGIN) / max_w;
+        } else if self.fit_page && self.viewport_h > 50.0 {
+            let by_width = (avail_w - 24.0 - 2.0 * MARGIN) / max_w;
+            let by_height = (self.viewport_h - 2.0 * MARGIN) / max_h;
+            self.scale = by_width.min(by_height);
         }
         let max_scale = MAX_TEXTURE_EDGE / ppp / max_w.max(max_h);
         self.scale = self.scale.clamp(0.1, max_scale.max(0.1));
@@ -1021,6 +1185,17 @@ impl App {
             let y = match jump {
                 Jump::Y(y) => y,
                 Jump::Page(p) => lay.tops[p.min(lay.tops.len() - 1)] - MARGIN,
+                Jump::Dest { page, y } => {
+                    let page = page.min(lay.tops.len() - 1);
+                    // Convert the target height to view space, so rotation is respected.
+                    let below_top = y
+                        .and_then(|y| {
+                            let aff = cached_affine(affines, &d.doc, page, rot)?;
+                            Some(aff.to_view([0.0, y])[1] * scale)
+                        })
+                        .unwrap_or(0.0);
+                    lay.tops[page] + below_top.max(0.0) - MARGIN
+                }
                 Jump::Match(m) => self
                     .search
                     .matches
@@ -1047,6 +1222,8 @@ impl App {
         let current_hit = self.search.current;
         let matches = &self.search.matches;
         let textures = &mut self.textures;
+        let links = &mut self.links;
+        let mut follow: Option<pdf::Target> = None;
         let selection = &mut self.selection;
         let selection_rects = &mut self.selection_rects;
 
@@ -1074,6 +1251,37 @@ impl App {
                     pdf::char_at(&d.doc, i, p).map(|c| (i, c))
                 };
 
+            // The link under the pointer, if any.
+            let link_at_pos = |affines: &mut HashMap<(usize, u8), Affine>,
+                               links: &mut HashMap<usize, Vec<pdf::Link>>,
+                               pos: Pos2|
+             -> Option<pdf::Target> {
+                let i = page_at(&lay, pos.y - content.min.y);
+                let r = page_rect(i);
+                if !r.contains(pos) {
+                    return None;
+                }
+                let aff = cached_affine(affines, &d.doc, i, rot)?;
+                let p = aff.to_pdf([(pos.x - r.min.x) / scale, (pos.y - r.min.y) / scale]);
+                let page_links = links.entry(i).or_insert_with(|| pdf::page_links(&d.doc, i));
+                link_at(page_links, p).map(|l| l.target.clone())
+            };
+            let over_link = if resp.hovered() && !resp.dragged() {
+                resp.hover_pos()
+                    .and_then(|pos| link_at_pos(affines, links, pos))
+            } else {
+                None
+            };
+            if let Some(target) = &over_link {
+                if let pdf::Target::Url(url) = target {
+                    // Show where a web link goes before it is clicked.
+                    resp.clone().on_hover_text(url);
+                }
+                if resp.clicked_by(PointerButton::Primary) {
+                    follow = Some(target.clone());
+                }
+            }
+
             // Dragging: pan the document, or select text. Middle-drag always pans.
             let pan = resp.dragged_by(PointerButton::Middle)
                 || (tool == Tool::Scroll && resp.dragged_by(PointerButton::Primary));
@@ -1086,6 +1294,7 @@ impl App {
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(match (pan, tool) {
                     (true, _) => CursorIcon::Grabbing,
+                    (false, _) if over_link.is_some() => CursorIcon::PointingHand,
                     (false, Tool::Scroll) => CursorIcon::Grab,
                     (false, Tool::Select) => CursorIcon::Text,
                 });
@@ -1125,7 +1334,7 @@ impl App {
                             ctx.request_repaint();
                         }
                     }
-                } else if resp.clicked() {
+                } else if resp.clicked() && over_link.is_none() {
                     *selection = None;
                     selection_rects.clear();
                 }
@@ -1168,6 +1377,16 @@ impl App {
                 }
                 if item(ui, "Fit width", "Ctrl+0", true) {
                     menu_action = Some(MenuAction::FitWidth);
+                }
+                if item(ui, "Fit page", "Ctrl+2", true) {
+                    menu_action = Some(MenuAction::FitPage);
+                }
+                if item(ui, "Actual size", "Ctrl+1", true) {
+                    menu_action = Some(MenuAction::ActualSize);
+                }
+                ui.separator();
+                if item(ui, "Go to page…", "Ctrl+G", true) {
+                    menu_action = Some(MenuAction::GoToPage);
                 }
                 ui.separator();
                 if item(ui, "Find…", "Ctrl+F", true) {
@@ -1297,8 +1516,141 @@ impl App {
                         .is_some_and(|s| width == (s.0 * scale * ppp).round().max(1.0) as u32)
             });
         }
+        if let Some(target) = follow {
+            self.follow(target);
+            ctx.request_repaint();
+        }
         if let Some(action) = menu_action {
             self.apply(ctx, action);
+            ctx.request_repaint();
+        }
+    }
+
+    fn open_goto(&mut self) {
+        if self.doc.is_some() {
+            self.goto = Some(GoTo {
+                input: String::new(),
+                wrong: false,
+                focus: true,
+            });
+        }
+    }
+
+    fn goto_dialog(&mut self, ctx: &egui::Context) {
+        let pages = self.page_count();
+        let Some(g) = &mut self.goto else { return };
+        let (mut submit, mut cancel) = (false, false);
+        egui::Window::new("Go to page")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut g.input)
+                            .hint_text("Page")
+                            .desired_width(70.0),
+                    );
+                    if g.focus {
+                        r.request_focus();
+                        g.focus = false;
+                    }
+                    ui.label(format!("of {pages}"));
+                    if r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                        submit = true;
+                    }
+                });
+                if g.wrong {
+                    ui.colored_label(
+                        Color32::LIGHT_RED,
+                        format!("Enter a number from 1 to {pages}."),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Go").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.goto = None;
+        } else if submit {
+            match parse_page(&g.input, pages) {
+                Some(page) => {
+                    self.jump = Some(Jump::Page(page));
+                    self.goto = None;
+                }
+                None => {
+                    g.wrong = true;
+                    g.focus = true;
+                }
+            }
+        }
+    }
+
+    /// The table of contents, as a tree that opens and closes.
+    fn outline_panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        fn items(
+            ui: &mut egui::Ui,
+            list: &[pdf::OutlineItem],
+            id: egui::Id,
+            clicked: &mut Option<pdf::Target>,
+        ) {
+            for (i, item) in list.iter().enumerate() {
+                let id = id.with(i);
+                let title = if item.title.is_empty() {
+                    "(untitled)"
+                } else {
+                    item.title.as_str()
+                };
+                let mut entry = |ui: &mut egui::Ui| {
+                    let r = ui
+                        .add_enabled(item.target.is_some(), egui::Button::new(title).frame(false));
+                    if r.clicked() {
+                        *clicked = item.target.clone();
+                    }
+                };
+                if item.children.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+                        entry(ui);
+                    });
+                } else {
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        false,
+                    )
+                    .show_header(ui, |ui| entry(ui))
+                    .body(|ui| items(ui, &item.children, id, clicked));
+                }
+            }
+        }
+
+        let mut clicked = None;
+        ui.add_space(4.0);
+        ui.strong("Contents");
+        ui.separator();
+        if let Some(d) = &self.doc {
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    items(
+                        ui,
+                        &d.outline,
+                        egui::Id::new(("outline", self.active)),
+                        &mut clicked,
+                    );
+                });
+        }
+        if let Some(target) = clicked {
+            self.follow(target);
             ctx.request_repaint();
         }
     }
@@ -1382,10 +1734,17 @@ impl eframe::App for App {
                 .show(ctx, |ui| self.tab_strip(ctx, ui));
         }
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ctx, ui));
+        if self.show_outline && self.doc.as_ref().is_some_and(|d| !d.outline.is_empty()) {
+            egui::SidePanel::left("outline")
+                .default_width(250.0)
+                .width_range(160.0..=500.0)
+                .show(ctx, |ui| self.outline_panel(ctx, ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(style::document_fill(&ctx.style().visuals)))
             .show(ctx, |ui| self.document_view(ctx, ui));
         self.password_dialog(ctx);
+        self.goto_dialog(ctx);
         self.print_progress(ctx);
     }
 }
@@ -1553,5 +1912,73 @@ mod tests {
         app.open(&ctx, b, None);
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.rotation, 0);
+    }
+
+    #[test]
+    fn go_to_page_accepts_only_real_pages() {
+        assert_eq!(parse_page("1", 56), Some(0));
+        assert_eq!(parse_page(" 56 ", 56), Some(55));
+        for bad in ["0", "57", "-3", "", "two", "1.5"] {
+            assert_eq!(parse_page(bad, 56), None, "{bad:?}");
+        }
+        assert_eq!(parse_page("1", 0), None);
+    }
+
+    #[test]
+    fn fit_modes_exclude_each_other() {
+        let s = pdf::tests::session();
+        let a = pdf::tests::make_pdf(s.pdfium, "fit-a.pdf", &[&["a"], &["b"]]);
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        app.open(&ctx, a, None);
+        assert!(app.fit_width && !app.fit_page);
+
+        app.set_fit(false, true);
+        assert!(!app.fit_width && app.fit_page);
+        assert!(matches!(app.jump, Some(Jump::Page(0))));
+        // A fit mode belongs to its tab, like the rest of the zoom state.
+        app.zoom_by(1.25);
+        assert!(!app.fit_width && !app.fit_page);
+        app.set_fit(false, true);
+        app.actual_size();
+        assert!(!app.fit_width && !app.fit_page);
+        assert_eq!(app.scale, ACTUAL_SIZE);
+    }
+
+    #[test]
+    fn links_and_outline_open_with_the_document() {
+        let s = pdf::tests::session();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/links.pdf");
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        app.open(&ctx, path, None);
+        let d = app.doc.as_ref().unwrap();
+        assert_eq!(d.outline.len(), 2);
+
+        // Hit-testing a page's links, in PDF points.
+        let links = pdf::page_links(&d.doc, 0);
+        assert!(link_at(&links, [100.0, 705.0])
+            .is_some_and(|l| matches!(l.target, pdf::Target::Url(_))));
+        assert!(link_at(&links, [100.0, 655.0])
+            .is_some_and(|l| matches!(l.target, pdf::Target::Page { page: 2, .. })));
+        assert!(link_at(&links, [100.0, 605.0]).is_none()); // the javascript: link was dropped
+        assert!(link_at(&links, [10.0, 10.0]).is_none());
+
+        // Following a page target jumps; a target past the end is ignored.
+        app.follow(pdf::Target::Page { page: 2, y: None });
+        assert!(matches!(app.jump, Some(Jump::Dest { page: 2, y: None })));
+        app.jump = None;
+        app.follow(pdf::Target::Page { page: 9, y: None });
+        assert!(app.jump.is_none());
+
+        // The outline travels with its tab.
+        app.show_outline = true;
+        let b = pdf::tests::make_pdf(s.pdfium, "links-b.pdf", &[&["b"]]);
+        app.open(&ctx, b, None);
+        assert!(app.doc.as_ref().unwrap().outline.is_empty());
+        app.switch_to(&ctx, 0);
+        assert_eq!(app.doc.as_ref().unwrap().outline.len(), 2);
+        assert!(app.links.is_empty()); // the cache is per tab
     }
 }

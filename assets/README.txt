@@ -40,6 +40,9 @@ Ctrl+C  Copy selection  Ctrl+A  Select all      Esc     Clear selection
 Ctrl+[  Rotate left     Ctrl+]  Rotate right    Ctrl+0  Fit width
 Ctrl+W  Close tab       Ctrl+Tab / Ctrl+Shift+Tab  Next / previous tab
 Ctrl +/-  or Ctrl+mouse wheel  Zoom             Page Up / Page Down / Home / End  Move around
+Ctrl+1  Actual size     Ctrl+2  Fit page        Ctrl+G  Go to page      Ctrl+B  Contents panel
+
+Links in a PDF can be clicked: page links jump, and web or mail links open in your browser.
 
 Right-click anywhere on the page for a menu. Choose "Scroll" (drag the page to scroll) or
 "Select text" (drag to select). Middle-mouse drag always scrolls.

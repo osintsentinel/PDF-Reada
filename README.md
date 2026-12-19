@@ -21,7 +21,10 @@ It does one thing: open a PDF and let you read, search, copy and print it.
 - **Print** (`Ctrl+P`, the Print… button or the right-click menu): the standard Windows print dialog with printer, page range, copies and collate. Pages are shrunk to fit, never enlarged, centred, and landscape pages are turned to fit. It follows your view rotation. A PDF's "no printing" setting is respected (see *Limits*)
 - Rotate the view left or right (toolbar, or `Ctrl+[` / `Ctrl+]`)
 - Password-protected PDFs: you are asked for the password when you open one
-- Zoom with `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl`+mouse wheel; `Ctrl+0` fits the width
+- Zoom with `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl`+mouse wheel; `Ctrl+0` fits the width, `Ctrl+2` fits a whole page, `Ctrl+1` shows actual size
+- **Links** work: click a link to jump to its page, or to open a web or mail link in your browser (hover to see where it goes; other kinds of link are ignored)
+- **Contents** panel (`Ctrl+B`) shows the document's table of contents when it has one; click an entry to jump there
+- **Go to page** with `Ctrl+G`, or click the page number in the toolbar
 - Right-click menu: Scroll / Select text, Copy, Select all, Rotate, Zoom, Fit width, Find, Print
 - **Tabs**: open several PDFs at once. The tab strip appears when two or more are open. Each tab keeps its own page, zoom, rotation and search. `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+W` or the × (or a middle-click) closes one
 - Open with `Ctrl+O` (pick several at once), drag and drop, or `pdf-reada.exe a.pdf b.pdf`
