@@ -11,6 +11,8 @@ It does one thing: open a PDF and let you read, search, copy and print it.
 - **Private.** It never connects to the internet and keeps no settings, history or cache. There is no telemetry, updater or ads. It contains no networking code.
 - **Viewer only.** No annotating, form filling, signing or editing, on purpose.
 
+<p align="center"><img src="docs/screenshot.png" alt="PDF-Reada showing a PDF in a tab" width="560"></p>
+
 ## What it does
 
 - Continuous scrolling, fitted to the window width and centred, also when maximised
@@ -69,9 +71,9 @@ cargo build --release --target x86_64-pc-windows-gnu
 Every push builds the Windows package and its checksum (the *Windows build* workflow). Pushing a version tag also publishes a GitHub Release with `SHA256SUMS.txt` attached:
 
 ```bash
-# set `version` in Cargo.toml (e.g. 0.1.0), commit and push, then:
-git tag v0.1.0
-git push origin v0.1.0
+# set `version` in Cargo.toml (e.g. 0.2.0), commit and push, then:
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The tag must match the version in `Cargo.toml`, or the build fails. A tag with a suffix such as `v0.2.0-rc1` becomes a pre-release.
