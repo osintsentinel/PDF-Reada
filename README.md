@@ -30,6 +30,25 @@ Cross-compile for Windows from Linux (needs `mingw-w64` and `rustup target add x
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
+## Releasing
+
+Every push builds the Windows package and its checksum (see the *Windows build* workflow). Pushing a version tag also publishes it as a GitHub Release, with `SHA256SUMS.txt` attached:
+
+```bash
+# 1. set `version` in Cargo.toml (e.g. 0.1.0), commit and push
+# 2. tag that commit and push the tag
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The tag must match the version in `Cargo.toml`, or the build fails. A tag with a suffix such as `v0.2.0-rc1` is published as a pre-release.
+
+To check a download, compare its hash with `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\PDF-Reada-0.1.0-windows-x64.zip -Algorithm SHA256
+```
+
 ## License
 
 [MIT](LICENSE)

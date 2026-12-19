@@ -44,3 +44,78 @@ jobs:
         with:
           name: PDF-Reada-windows-x64
           path: dist/PDF-Reada
+
+      # The zip users download, plus its checksum. Built on every push so the
+      # packaging is always tested; only tags publish it (see the release job).
+      - name: Create release zip and checksums
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+            if (-not $tag.StartsWith("v$version")) {
+              throw "Tag $tag does not match the version in Cargo.toml ($version). Bump Cargo.toml, commit, and tag again."
+            }
+          }
+          New-Item -ItemType Directory -Force release | Out-Null
+          $name = "PDF-Reada-$version-windows-x64.zip"
+          Compress-Archive -Path dist/PDF-Reada -DestinationPath "release/$name"
+          $hash = (Get-FileHash "release/$name" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("release/SHA256SUMS.txt", "$hash  $name`n")
+          Get-Content release/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release/*
+
+  release:
+    # Only runs for tags like v0.1.0. Has write access; the build job does not.
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release
+
+      - name: Publish GitHub Release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          zip=$(ls PDF-Reada-*-windows-x64.zip)
+          cat > notes.md <<EOF
+          ## Download
+
+          \`$zip\`: unzip it and run \`pdf-reada.exe\`. Keep \`pdfium.dll\` in the same folder.
+
+          ## Verify your download
+
+          Compare the hash of the file you downloaded with \`SHA256SUMS.txt\` (attached below).
+          In PowerShell:
+
+          \`\`\`powershell
+          Get-FileHash .\\$zip -Algorithm SHA256
+          \`\`\`
+
+          The app is not code-signed yet, so Windows SmartScreen or your browser may warn about
+          a new, unrecognised program. If the hash matches, the file is exactly what this
+          repository's build produced.
+
+          ---
+
+          EOF
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "$zip" SHA256SUMS.txt \
+            --title "PDF-Reada $TAG" \
+            --notes-file notes.md --generate-notes \
+            --verify-tag "${flags[@]}"
