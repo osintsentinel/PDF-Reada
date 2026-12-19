@@ -156,3 +156,25 @@ jobs:
             --title "PDF-Reada $TAG" \
             --notes-file notes.md --generate-notes \
             --verify-tag "${flags[@]}"
+
+  # The release job only runs for tags, so its first steps would otherwise go untested until
+  # release day. This runs them on every other build: fetch the artifact the way the release
+  # job does and check the zip against its checksum, publishing nothing.
+  verify-release-files:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release
+
+      - name: Check the zip against its checksum
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          ls PDF-Reada-*-windows-x64.zip
