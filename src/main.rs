@@ -1,7 +1,10 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
+mod cli;
 mod pdf;
 mod print;
+#[cfg(windows)]
+mod single;
 mod style;
 
 use eframe::egui::{
@@ -11,7 +14,8 @@ use pdf::{Affine, CharPos, Match};
 use pdfium_render::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Gap between pages and around the document, in points (logical pixels).
 const MARGIN: f32 = 12.0;
@@ -24,31 +28,123 @@ const MAX_TEXTURE_EDGE: f32 = 8192.0;
 // Layout
 // ---------------------------------------------------------------------------
 
-struct Layout {
-    /// Top edge of each page in content coordinates.
-    tops: Vec<f32>,
-    total_height: f32,
+/// How pages sit on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PageLayout {
+    /// One page across, scrolling down.
+    Single,
+    /// Two pages side by side, like an open book: 1-2, 3-4, ...
+    Facing,
+    /// Like `Facing`, but the first page stands alone as the cover: 1, 2-3, 4-5, ...
+    Book,
 }
 
-fn layout(sizes: &[(f32, f32)], scale: f32) -> Layout {
-    let mut tops = Vec::with_capacity(sizes.len());
+impl PageLayout {
+    fn columns(self) -> usize {
+        if self == PageLayout::Single {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            PageLayout::Single => PageLayout::Facing,
+            PageLayout::Facing => PageLayout::Book,
+            PageLayout::Book => PageLayout::Single,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PageLayout::Single => "1 page",
+            PageLayout::Facing => "2 pages",
+            PageLayout::Book => "Book",
+        }
+    }
+}
+
+/// The first page of the row (spread) that holds `page`.
+fn row_start(mode: PageLayout, page: usize) -> usize {
+    match mode {
+        PageLayout::Single => page,
+        PageLayout::Facing => page & !1,
+        PageLayout::Book if page == 0 => 0,
+        PageLayout::Book => page - (page - 1) % 2,
+    }
+}
+
+/// How many pages the row starting at `start` holds, out of `count` pages.
+fn row_len(mode: PageLayout, start: usize, count: usize) -> usize {
+    let room = count.saturating_sub(start);
+    match mode {
+        PageLayout::Single => room.min(1),
+        PageLayout::Book if start == 0 => room.min(1),
+        _ => room.min(2),
+    }
+}
+
+struct Layout {
+    /// Top edge of each page in content coordinates (pages in a row share one).
+    tops: Vec<f32>,
+    /// Left edge of each page, measured from the horizontal centre of the content.
+    lefts: Vec<f32>,
+    total_height: f32,
+    /// Narrowest content that holds every row.
+    min_width: f32,
+}
+
+fn layout(sizes: &[(f32, f32)], scale: f32, mode: PageLayout) -> Layout {
+    let n = sizes.len();
+    let mut tops = vec![0.0; n];
+    let mut lefts = vec![0.0; n];
     let mut y = MARGIN;
-    for &(_, h) in sizes {
-        tops.push(y);
-        y += h * scale + MARGIN;
+    let mut half = 0.0f32;
+    let mut start = 0;
+    while start < n {
+        let len = row_len(mode, start, n);
+        let mut row_h = 0.0f32;
+        for i in start..start + len {
+            let (w, h) = (sizes[i].0 * scale, sizes[i].1 * scale);
+            tops[i] = y;
+            row_h = row_h.max(h);
+            // The gutter is the centre line. A lone page takes the right-hand side when
+            // it is a cover and the left-hand side when it is the last one.
+            let right_side = if len == 2 {
+                i > start
+            } else {
+                mode == PageLayout::Book && start == 0
+            };
+            lefts[i] = match (mode, right_side) {
+                (PageLayout::Single, _) => -w / 2.0,
+                (_, true) => MARGIN / 2.0,
+                (_, false) => -(MARGIN / 2.0 + w),
+            };
+            half = half.max(-lefts[i]).max(lefts[i] + w);
+        }
+        y += row_h + MARGIN;
+        start += len;
     }
     Layout {
         tops,
+        lefts,
         total_height: y,
+        min_width: 2.0 * half + 2.0 * MARGIN,
     }
 }
 
-/// Index of the page that contains (or is nearest above) content-space `y`.
+/// Index of the first page of the row that contains (or is nearest above) content-space `y`.
 fn page_at(layout: &Layout, y: f32) -> usize {
-    layout
+    let Some(last) = layout
         .tops
         .partition_point(|&top| top <= y + MARGIN / 2.0)
-        .saturating_sub(1)
+        .checked_sub(1)
+    else {
+        return 0;
+    };
+    let top = layout.tops[last];
+    layout.tops.partition_point(|&t| t < top)
 }
 
 fn cached_affine(
@@ -124,8 +220,58 @@ enum Tool {
     Select,
 }
 
+/// A file's size and last-change time, used to notice when another program rewrites it.
+type Stamp = (SystemTime, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// What to do about a file, given how it looked when loaded, how it looked at the last
+/// check (if that already differed), and how it looks now. A change must hold still for
+/// one check before we reload, so a file that is still being written isn't read half-done.
+#[derive(Debug, PartialEq)]
+enum Reload {
+    Idle,
+    Wait,
+    Now,
+}
+
+fn reload_step(loaded: Option<Stamp>, settling: Option<Stamp>, now: Option<Stamp>) -> Reload {
+    match now {
+        None => Reload::Idle,
+        Some(n) if Some(n) == loaded => Reload::Idle,
+        Some(n) if Some(n) == settling => Reload::Now,
+        Some(_) => Reload::Wait,
+    }
+}
+
+/// Files up to this size are read into memory, which leaves the file free for other
+/// programs to replace or delete while it's open. Bigger ones are streamed from disk.
+const IN_MEMORY_LIMIT: u64 = 100 * 1024 * 1024;
+
+fn load_doc(
+    pdfium: &'static Pdfium,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<PdfDocument<'static>, PdfiumError> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() <= IN_MEMORY_LIMIT) {
+        if let Ok(bytes) = std::fs::read(path) {
+            return pdfium.load_pdf_from_byte_vec(bytes, password);
+        }
+    }
+    pdfium.load_pdf_from_file(path, password)
+}
+
 struct Doc {
     doc: PdfDocument<'static>,
+    path: PathBuf,
+    /// Kept (in memory only) so the file can be reloaded without asking again.
+    password: Option<String>,
+    stamp: Option<Stamp>,
+    /// A newer stamp seen at the last check, waiting to hold still.
+    settling: Option<Stamp>,
     /// File name, shown in the title bar and given to the print spooler.
     name: String,
     /// Page (width, height) in points, as pdfium reports them (before our view rotation).
@@ -143,6 +289,7 @@ struct Tab {
     fit_width: bool,
     fit_page: bool,
     rotation: u8,
+    page_layout: PageLayout,
     scroll_y: f32,
     current_page: usize,
     search: Search,
@@ -227,6 +374,7 @@ fn open_url(url: &str) -> Result<(), String> {
 
 struct PasswordPrompt {
     path: PathBuf,
+    view: cli::View,
     input: String,
     wrong: bool,
     focus: bool,
@@ -245,6 +393,8 @@ enum MenuAction {
     GoToPage,
     Find,
     Print,
+    Layout(PageLayout),
+    FullScreen,
 }
 
 enum Jump {
@@ -273,6 +423,7 @@ struct App {
     fit_page: bool,
     /// View rotation in quarter turns clockwise.
     rotation: u8,
+    page_layout: PageLayout,
     tool: Tool,
     textures: HashMap<(usize, u32, u8), egui::TextureHandle>,
     affines: HashMap<(usize, u8), Affine>,
@@ -292,7 +443,18 @@ struct App {
     password: Option<PasswordPrompt>,
     error: Option<String>,
     /// File passed on the command line (e.g. via "Open with"), opened on the first frame.
-    startup: Vec<PathBuf>,
+    startup: cli::Args,
+    /// Command lines handed over by later launches (see `single.rs`).
+    incoming: Option<mpsc::Receiver<String>>,
+    /// Bring the window to the front on the next frame.
+    raise: bool,
+    last_poll: Instant,
+    /// Full screen, one page at a time, no toolbar.
+    presentation: bool,
+    /// The zoom before full screen, if it was a fixed one.
+    pres_scale: Option<f32>,
+    pres_step_at: Instant,
+    pres_cursor_at: Instant,
     print_job: Option<print::Job>,
     want_print: bool,
 }
@@ -318,6 +480,7 @@ impl App {
             fit_width: true,
             fit_page: false,
             rotation: 0,
+            page_layout: PageLayout::Single,
             tool: Tool::Scroll,
             textures: HashMap::new(),
             affines: HashMap::new(),
@@ -334,13 +497,31 @@ impl App {
             selection_rects: HashMap::new(),
             password: None,
             error: None,
-            startup: std::env::args_os().skip(1).map(PathBuf::from).collect(),
+            startup: cli::parse(std::env::args_os().skip(1)),
+            incoming: None,
+            raise: false,
+            last_poll: Instant::now(),
+            presentation: false,
+            pres_scale: None,
+            pres_step_at: Instant::now(),
+            pres_cursor_at: Instant::now(),
             print_job: None,
             want_print: false,
         }
     }
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf, password: Option<&str>) {
+        self.open_with(ctx, path, password, &cli::View::default());
+    }
+
+    /// Opens `path` (or shows its tab if it is already open), then applies `view`.
+    fn open_with(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        password: Option<&str>,
+        view: &cli::View,
+    ) {
         let Ok(pdfium) = self.pdfium else { return };
         // Already open? Just show that tab.
         let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
@@ -350,9 +531,11 @@ impl App {
         if let Some(i) = self.tabs.iter().position(|t| same(&t.path, &path)) {
             self.password = None;
             self.switch_to(ctx, i);
+            self.apply_view(view);
             return;
         }
-        let loaded = pdfium.load_pdf_from_file(&path, password).and_then(|doc| {
+        let file_stamp = stamp(&path);
+        let loaded = load_doc(pdfium, &path, password).and_then(|doc| {
             let sizes = doc
                 .pages()
                 .page_sizes()?
@@ -369,7 +552,7 @@ impl App {
                     .unwrap_or_default();
                 self.park_active();
                 self.tabs.push(TabSlot {
-                    path,
+                    path: path.clone(),
                     name: name.clone(),
                     stored: None,
                 });
@@ -381,6 +564,10 @@ impl App {
                         doc: Doc {
                             outline: pdf::outline(&doc),
                             doc,
+                            path,
+                            password: password.map(str::to_owned),
+                            stamp: file_stamp,
+                            settling: None,
                             sizes,
                             name,
                         },
@@ -388,6 +575,7 @@ impl App {
                         fit_width: true,
                         fit_page: false,
                         rotation: 0,
+                        page_layout: PageLayout::Single,
                         scroll_y: 0.0,
                         current_page: 0,
                         search: Search::default(),
@@ -395,11 +583,13 @@ impl App {
                     },
                 );
                 self.password = None;
+                self.apply_view(view);
             }
             Ok(_) => self.error = Some("This PDF has no pages.".into()),
             Err(e) if pdf::is_password_error(&e) => {
                 self.password = Some(PasswordPrompt {
                     path,
+                    view: *view,
                     input: String::new(),
                     wrong: password.is_some(),
                     focus: true,
@@ -435,6 +625,7 @@ impl App {
             fit_width: self.fit_width,
             fit_page: self.fit_page,
             rotation: self.rotation,
+            page_layout: self.page_layout,
             scroll_y: self.scroll_y,
             current_page: self.current_page,
             search: std::mem::take(&mut self.search),
@@ -456,6 +647,8 @@ impl App {
         self.fit_width = tab.fit_width;
         self.fit_page = tab.fit_page;
         self.rotation = tab.rotation;
+        self.page_layout = tab.page_layout;
+        self.pres_scale = None;
         self.scroll_y = tab.scroll_y;
         self.current_page = tab.current_page;
         self.search = tab.search;
@@ -493,6 +686,7 @@ impl App {
             self.search = Search::default();
             self.selection = None;
             self.rotation = 0;
+            self.page_layout = PageLayout::Single;
             self.current_page = 0;
             self.scroll_y = 0.0;
             self.error = None;
@@ -638,6 +832,183 @@ impl App {
         }
     }
 
+    /// Applies a command line's `-page` and `-zoom` to the tab on screen.
+    fn apply_view(&mut self, view: &cli::View) {
+        if self.doc.is_none() {
+            return;
+        }
+        match view.zoom {
+            Some(cli::Zoom::FitWidth) => self.set_fit(true, false),
+            Some(cli::Zoom::FitPage) => self.set_fit(false, true),
+            Some(cli::Zoom::Actual) => self.actual_size(),
+            Some(cli::Zoom::Percent(p)) => {
+                self.set_fit(false, false);
+                self.scale = p / 100.0 * ACTUAL_SIZE;
+                self.jump = Some(Jump::Page(self.current_page));
+            }
+            None => {}
+        }
+        if let Some(page) = view.page {
+            let last = self.page_count().saturating_sub(1);
+            self.jump = Some(Jump::Page((page - 1).min(last)));
+        }
+    }
+
+    /// Opens what another launch of the program asked for, and brings the window forward.
+    fn handle_message(&mut self, ctx: &egui::Context, message: &str) {
+        let mut args = cli::parse(message.split('\n').filter(|l| !l.is_empty()));
+        // Anything can reach the pipe, so only things that look like PDFs are opened.
+        args.files
+            .retain(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")));
+        for file in args.files {
+            self.open_with(ctx, file, None, &args.view);
+        }
+        self.raise = true;
+    }
+
+    fn drain_incoming(&mut self, ctx: &egui::Context) {
+        let messages: Vec<String> = self
+            .incoming
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for message in messages {
+            self.handle_message(ctx, &message);
+        }
+    }
+
+    /// Reloads the tab on screen if another program has changed its file.
+    fn check_reload(&mut self) {
+        let Ok(pdfium) = self.pdfium else { return };
+        let Some(d) = &mut self.doc else { return };
+        let now = stamp(&d.path);
+        match reload_step(d.stamp, d.settling, now) {
+            Reload::Idle => d.settling = None,
+            Reload::Wait => d.settling = now,
+            Reload::Now => {
+                d.settling = None;
+                // Whatever happens, don't try this version of the file again.
+                d.stamp = now;
+                let fresh = load_doc(pdfium, &d.path, d.password.as_deref())
+                    .and_then(|doc| {
+                        let sizes = doc
+                            .pages()
+                            .page_sizes()?
+                            .iter()
+                            .map(|r| (r.width().value, r.height().value))
+                            .collect::<Vec<_>>();
+                        Ok((doc, sizes))
+                    })
+                    .ok()
+                    .filter(|(_, sizes)| !sizes.is_empty());
+                // A half-written or broken file leaves the old view in place.
+                let Some((doc, sizes)) = fresh else { return };
+                d.outline = pdf::outline(&doc);
+                d.doc = doc;
+                d.sizes = sizes;
+                self.print_job = None;
+                self.textures.clear();
+                self.affines.clear();
+                self.links.clear();
+                self.selection = None;
+                self.selection_rects.clear();
+                // Search again on the new text, if a search was showing.
+                let query = std::mem::take(&mut self.search.active);
+                self.search.clear();
+                self.search.active = query;
+                self.current_page = self.current_page.min(self.page_count() - 1);
+                self.jump = Some(Jump::Y(self.scroll_y));
+            }
+        }
+    }
+
+    fn set_page_layout(&mut self, mode: PageLayout) {
+        if mode != self.page_layout && self.doc.is_some() {
+            self.page_layout = mode;
+            self.jump = Some(Jump::Page(self.current_page));
+        }
+    }
+
+    /// Moves a row of pages (a spread in the two-page layouts) forwards or back.
+    fn step_page(&mut self, forward: bool) {
+        let n = self.page_count();
+        if n == 0 {
+            return;
+        }
+        let mode = self.page_layout;
+        let start = row_start(mode, self.current_page);
+        let target = if forward {
+            start + row_len(mode, start, n)
+        } else {
+            row_start(mode, start.saturating_sub(1))
+        };
+        self.jump = Some(Jump::Page(target.min(n - 1)));
+    }
+
+    /// Full screen: no toolbar, one page (or spread) at a time, fitted to the screen.
+    fn set_presentation(&mut self, ctx: &egui::Context, on: bool) {
+        if on == self.presentation || (on && self.doc.is_none()) {
+            return;
+        }
+        self.presentation = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if on {
+            self.pres_scale = Some(self.scale);
+            self.pres_cursor_at = Instant::now();
+        } else if let Some(scale) = self.pres_scale.take() {
+            if !self.fit_width && !self.fit_page {
+                self.scale = scale;
+            }
+        }
+        self.jump = Some(Jump::Page(self.current_page));
+    }
+
+    fn presentation_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input()
+            || self.password.is_some()
+            || self.goto.is_some()
+            || self.print_job.is_some()
+        {
+            return;
+        }
+        let (esc, next, prev, home, end, wheel) = ctx.input(|i| {
+            let any = |keys: &[Key]| keys.iter().any(|k| i.key_pressed(*k));
+            (
+                any(&[Key::Escape]),
+                any(&[
+                    Key::PageDown,
+                    Key::Space,
+                    Key::Enter,
+                    Key::ArrowRight,
+                    Key::ArrowDown,
+                ]),
+                any(&[Key::PageUp, Key::Backspace, Key::ArrowLeft, Key::ArrowUp]),
+                any(&[Key::Home]),
+                any(&[Key::End]),
+                i.raw_scroll_delta.y,
+            )
+        });
+        let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed());
+        if moved {
+            self.pres_cursor_at = Instant::now();
+        }
+        if esc {
+            self.set_presentation(ctx, false);
+        } else if next {
+            self.step_page(true);
+        } else if prev {
+            self.step_page(false);
+        } else if home {
+            self.jump = Some(Jump::Page(0));
+        } else if end {
+            self.jump = Some(Jump::Page(self.page_count().saturating_sub(1)));
+        } else if wheel.abs() > 1.0 && self.pres_step_at.elapsed() > Duration::from_millis(180) {
+            // One notch of the wheel turns one page.
+            self.pres_step_at = Instant::now();
+            self.step_page(wheel < 0.0);
+        }
+    }
+
     fn zoom_by(&mut self, factor: f32) {
         self.fit_width = false;
         self.fit_page = false;
@@ -759,6 +1130,8 @@ impl App {
             MenuAction::GoToPage => self.open_goto(),
             MenuAction::Find => self.focus_search = true,
             MenuAction::Print => self.want_print = true,
+            MenuAction::Layout(mode) => self.set_page_layout(mode),
+            MenuAction::FullScreen => self.set_presentation(ctx, true),
         }
     }
 
@@ -825,6 +1198,19 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        let (full_screen, full_screen_alt) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::F11),
+                i.consume_key(Modifiers::NONE, Key::F5),
+            )
+        });
+        if full_screen || full_screen_alt {
+            self.set_presentation(ctx, !self.presentation);
+        }
+        if self.presentation {
+            self.presentation_keys(ctx);
+            return;
+        }
         // Shift+Tab first, so Ctrl+Shift+Tab isn't taken for Ctrl+Tab.
         let (prev_tab, next_tab, close_tab) = ctx.input_mut(|i| {
             (
@@ -849,6 +1235,19 @@ impl App {
                 i.consume_key(Modifiers::COMMAND, Key::B),
             )
         });
+        let modes = ctx.input_mut(|i| {
+            [
+                (Key::Num6, PageLayout::Single),
+                (Key::Num7, PageLayout::Facing),
+                (Key::Num8, PageLayout::Book),
+            ]
+            .into_iter()
+            .find(|(k, _)| i.consume_key(Modifiers::COMMAND, *k))
+            .map(|(_, m)| m)
+        });
+        if let Some(mode) = modes {
+            self.set_page_layout(mode);
+        }
         let (open, print, find, fit, zoom_in, zoom_out, rot_left, rot_right) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::O),
@@ -966,20 +1365,24 @@ impl App {
             ui.add_enabled_ui(n > 0, |ui| {
                 ui.separator();
                 if ui.button("◀").on_hover_text("Previous page").clicked() {
-                    self.jump = Some(Jump::Page(self.current_page.saturating_sub(1)));
+                    self.step_page(false);
                 }
+                let first = self.current_page + 1;
+                let last = first + row_len(self.page_layout, self.current_page, n).max(1) - 1;
+                let shown = if last > first {
+                    format!("{first}–{last}")
+                } else {
+                    first.to_string()
+                };
                 if ui
-                    .add(
-                        egui::Button::new(format!("{} / {}", self.current_page + 1, n.max(1)))
-                            .frame(false),
-                    )
+                    .add(egui::Button::new(format!("{shown} / {}", n.max(1))).frame(false))
                     .on_hover_text("Go to page (Ctrl+G)")
                     .clicked()
                 {
                     self.open_goto();
                 }
                 if ui.button("▶").on_hover_text("Next page").clicked() {
-                    self.jump = Some(Jump::Page((self.current_page + 1).min(n.saturating_sub(1))));
+                    self.step_page(true);
                 }
                 ui.separator();
                 if ui.button("−").on_hover_text("Zoom out (Ctrl+−)").clicked() {
@@ -1002,6 +1405,13 @@ impl App {
                 }
                 if rotate_button(ui, true, "Rotate right (Ctrl+])").clicked() {
                     self.rotate(1);
+                }
+                if ui
+                    .button(self.page_layout.label())
+                    .on_hover_text("Page layout: 1 page, 2 pages, book (Ctrl+6, 7, 8)")
+                    .clicked()
+                {
+                    self.set_page_layout(self.page_layout.next());
                 }
                 ui.separator();
                 if ui
@@ -1121,7 +1531,7 @@ impl App {
             self.password = None;
         } else if submit {
             if let Some(p) = self.password.take() {
-                self.open(ctx, p.path, Some(&p.input));
+                self.open_with(ctx, p.path, Some(&p.input), &p.view);
             }
         }
     }
@@ -1155,10 +1565,15 @@ impl App {
         let max_h = vsizes.iter().map(|s| s.1).fold(1.0, f32::max);
 
         // Work out the scale: fit to the window width, or the user's zoom.
-        if self.fit_width {
-            self.scale = (avail_w - 24.0 - 2.0 * MARGIN) / max_w;
-        } else if self.fit_page && self.viewport_h > 50.0 {
-            let by_width = (avail_w - 24.0 - 2.0 * MARGIN) / max_w;
+        // Full screen always fits whole pages.
+        let presenting = self.presentation;
+        let fit_width = self.fit_width && !presenting;
+        let fit_page = self.fit_page || presenting;
+        let cols = self.page_layout.columns() as f32;
+        let by_width = (avail_w - 24.0 - (cols + 1.0) * MARGIN) / (cols * max_w);
+        if fit_width {
+            self.scale = by_width;
+        } else if fit_page && self.viewport_h > 50.0 {
             let by_height = (self.viewport_h - 2.0 * MARGIN) / max_h;
             self.scale = by_width.min(by_height);
         }
@@ -1176,11 +1591,12 @@ impl App {
         self.last_scale = self.scale;
         let scale = self.scale;
 
-        let lay = layout(&vsizes, scale);
+        let lay = layout(&vsizes, scale, self.page_layout);
         let affines = &mut self.affines;
         let mut area = egui::ScrollArea::both()
             .auto_shrink([false, false])
-            .drag_to_scroll(false);
+            .drag_to_scroll(false)
+            .enable_scrolling(!presenting);
         if let Some(jump) = self.jump.take() {
             let y = match jump {
                 Jump::Y(y) => y,
@@ -1219,16 +1635,19 @@ impl App {
         let mut missing = false;
         let mut visible = (usize::MAX, 0usize);
         let tool = self.tool;
+        let page_layout = self.page_layout;
         let current_hit = self.search.current;
         let matches = &self.search.matches;
         let textures = &mut self.textures;
         let links = &mut self.links;
         let mut follow: Option<pdf::Target> = None;
+        let mut page_step: Option<bool> = None;
+        let hide_cursor = presenting && self.pres_cursor_at.elapsed() > Duration::from_secs(2);
         let selection = &mut self.selection;
         let selection_rects = &mut self.selection_rects;
 
         let out = area.show_viewport(ui, |ui, viewport| {
-            let content_w = (max_w * scale + 2.0 * MARGIN).max(viewport.width());
+            let content_w = lay.min_width.max(viewport.width());
             let (content, resp) = ui.allocate_exact_size(
                 Vec2::new(content_w, lay.total_height),
                 Sense::click_and_drag(),
@@ -1237,14 +1656,24 @@ impl App {
             let page_rect = |i: usize| -> Rect {
                 let (w, h) = (vsizes[i].0 * scale, vsizes[i].1 * scale);
                 Rect::from_min_size(
-                    content.min + Vec2::new((content_w - w) / 2.0, lay.tops[i]),
+                    content.min + Vec2::new(content_w / 2.0 + lay.lefts[i], lay.tops[i]),
                     Vec2::new(w, h),
                 )
+            };
+            // The page under a screen position; in a spread, the side of the gutter decides.
+            let page_for = |pos: Pos2| -> usize {
+                let i = page_at(&lay, pos.y - content.min.y);
+                let partner = i + 1 < vsizes.len() && lay.tops[i + 1] == lay.tops[i];
+                if partner && pos.x >= content.min.x + content_w / 2.0 {
+                    i + 1
+                } else {
+                    i
+                }
             };
             // Which character is under a screen position?
             let hit_test =
                 |affines: &mut HashMap<(usize, u8), Affine>, pos: Pos2| -> Option<CharPos> {
-                    let i = page_at(&lay, pos.y - content.min.y);
+                    let i = page_for(pos);
                     let r = page_rect(i);
                     let aff = cached_affine(affines, &d.doc, i, rot)?;
                     let p = aff.to_pdf([(pos.x - r.min.x) / scale, (pos.y - r.min.y) / scale]);
@@ -1256,7 +1685,7 @@ impl App {
                                links: &mut HashMap<usize, Vec<pdf::Link>>,
                                pos: Pos2|
              -> Option<pdf::Target> {
-                let i = page_at(&lay, pos.y - content.min.y);
+                let i = page_for(pos);
                 let r = page_rect(i);
                 if !r.contains(pos) {
                     return None;
@@ -1282,9 +1711,20 @@ impl App {
                 }
             }
 
+            // Full screen: click for the next page, right-click for the one before.
+            if presenting {
+                if over_link.is_none() && resp.clicked_by(PointerButton::Primary) {
+                    page_step = Some(true);
+                }
+                if resp.clicked_by(PointerButton::Secondary) {
+                    page_step = Some(false);
+                }
+            }
+
             // Dragging: pan the document, or select text. Middle-drag always pans.
-            let pan = resp.dragged_by(PointerButton::Middle)
-                || (tool == Tool::Scroll && resp.dragged_by(PointerButton::Primary));
+            let pan = !presenting
+                && (resp.dragged_by(PointerButton::Middle)
+                    || (tool == Tool::Scroll && resp.dragged_by(PointerButton::Primary)));
             if pan {
                 ui.scroll_with_delta_animation(
                     resp.drag_delta(),
@@ -1293,13 +1733,15 @@ impl App {
             }
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(match (pan, tool) {
+                    _ if hide_cursor => CursorIcon::None,
+                    _ if presenting && over_link.is_none() => CursorIcon::Default,
                     (true, _) => CursorIcon::Grabbing,
                     (false, _) if over_link.is_some() => CursorIcon::PointingHand,
                     (false, Tool::Scroll) => CursorIcon::Grab,
                     (false, Tool::Select) => CursorIcon::Text,
                 });
             }
-            if tool == Tool::Select {
+            if tool == Tool::Select && !presenting {
                 if resp.drag_started_by(PointerButton::Primary) {
                     let origin = ui.input(|i| i.pointer.press_origin());
                     if let Some(c) = origin.and_then(|pos| hit_test(affines, pos)) {
@@ -1343,7 +1785,12 @@ impl App {
 
             // Right-click menu.
             let has_selection = sel_now.is_some();
-            resp.context_menu(|ui| {
+            let menu_resp = resp.clone();
+            menu_resp.context_menu(|ui| {
+                if presenting {
+                    ui.close_menu();
+                    return;
+                }
                 if ui.radio(tool == Tool::Scroll, "Scroll").clicked() {
                     menu_action = Some(MenuAction::SetTool(Tool::Scroll));
                 }
@@ -1383,6 +1830,28 @@ impl App {
                 }
                 if item(ui, "Actual size", "Ctrl+1", true) {
                     menu_action = Some(MenuAction::ActualSize);
+                }
+                ui.separator();
+                for (mode, label, keys) in [
+                    (PageLayout::Single, "One page", "Ctrl+6"),
+                    (PageLayout::Facing, "Two pages", "Ctrl+7"),
+                    (PageLayout::Book, "Book view", "Ctrl+8"),
+                ] {
+                    if ui
+                        .add(
+                            egui::Button::new(format!(
+                                "{} {label}",
+                                if page_layout == mode { "●" } else { "○" }
+                            ))
+                            .shortcut_text(keys),
+                        )
+                        .clicked()
+                    {
+                        menu_action = Some(MenuAction::Layout(mode));
+                    }
+                }
+                if item(ui, "Full screen", "F11", true) {
+                    menu_action = Some(MenuAction::FullScreen);
                 }
                 ui.separator();
                 if item(ui, "Go to page…", "Ctrl+G", true) {
@@ -1519,6 +1988,13 @@ impl App {
         if let Some(target) = follow {
             self.follow(target);
             ctx.request_repaint();
+        }
+        if let Some(forward) = page_step {
+            self.step_page(forward);
+            ctx.request_repaint();
+        }
+        if hide_cursor || presenting {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
         if let Some(action) = menu_action {
             self.apply(ctx, action);
@@ -1698,8 +2174,27 @@ fn rotate_button(ui: &mut egui::Ui, clockwise: bool, tooltip: &str) -> egui::Res
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        for path in std::mem::take(&mut self.startup) {
-            self.open(ctx, path, None);
+        let startup = std::mem::take(&mut self.startup);
+        for path in startup.files {
+            self.open_with(ctx, path, None, &startup.view);
+        }
+        self.drain_incoming(ctx);
+        if std::mem::take(&mut self.raise) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            #[cfg(windows)]
+            if let Some(hwnd) = owner_window(frame) {
+                single::raise(hwnd);
+            }
+        }
+        // Notice when another program rewrites the open file (a once-a-second stat call).
+        if self.last_poll.elapsed() >= Duration::from_secs(1) {
+            self.last_poll = Instant::now();
+            self.check_reload();
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if self.presentation && self.doc.is_none() {
+            self.set_presentation(ctx, false);
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -1719,7 +2214,8 @@ impl eframe::App for App {
         self.pump_search(ctx);
 
         // The strip only appears once there is something to switch between.
-        if self.tabs.len() > 1 {
+        let chrome = !self.presentation;
+        if chrome && self.tabs.len() > 1 {
             let frame = egui::Frame::new()
                 .fill(style::strip_fill(&ctx.style().visuals))
                 .inner_margin(egui::Margin {
@@ -1733,15 +2229,22 @@ impl eframe::App for App {
                 .show_separator_line(false)
                 .show(ctx, |ui| self.tab_strip(ctx, ui));
         }
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ctx, ui));
-        if self.show_outline && self.doc.as_ref().is_some_and(|d| !d.outline.is_empty()) {
+        if chrome {
+            egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ctx, ui));
+        }
+        if chrome && self.show_outline && self.doc.as_ref().is_some_and(|d| !d.outline.is_empty()) {
             egui::SidePanel::left("outline")
                 .default_width(250.0)
                 .width_range(160.0..=500.0)
                 .show(ctx, |ui| self.outline_panel(ctx, ui));
         }
+        let backdrop = if self.presentation {
+            Color32::BLACK
+        } else {
+            style::document_fill(&ctx.style().visuals)
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(style::document_fill(&ctx.style().visuals)))
+            .frame(egui::Frame::NONE.fill(backdrop))
             .show(ctx, |ui| self.document_view(ctx, ui));
         self.password_dialog(ctx);
         self.goto_dialog(ctx);
@@ -1779,6 +2282,16 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    // One window for every launch: hand our files to the one that's open, if any.
+    #[cfg(windows)]
+    let listener = {
+        let args = cli::parse(std::env::args_os().skip(1));
+        match single::claim(&args.to_message()) {
+            single::Role::Forwarded => return Ok(()),
+            single::Role::Primary(listener) => Some(listener),
+            single::Role::Alone => None,
+        }
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 900.0])
         .with_min_inner_size([480.0, 320.0]);
@@ -1794,7 +2307,16 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             style::install(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            #[allow(unused_mut)]
+            let mut app = App::new();
+            #[cfg(windows)]
+            if let Some(listener) = listener {
+                let (tx, rx) = mpsc::channel();
+                let ctx = cc.egui_ctx.clone();
+                listener.spawn(single::forwarder(tx, move || ctx.request_repaint()));
+                app.incoming = Some(rx);
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -1806,12 +2328,256 @@ mod tests {
     #[test]
     fn layout_places_pages_in_order_and_finds_current_page() {
         let sizes = vec![(600.0, 800.0); 3];
-        let l = layout(&sizes, 1.0);
+        let l = layout(&sizes, 1.0, PageLayout::Single);
         assert_eq!(l.tops, vec![12.0, 824.0, 1636.0]);
+        assert_eq!(l.lefts, vec![-300.0; 3]);
+        assert_eq!(l.min_width, 624.0);
         assert_eq!(l.total_height, 2448.0);
         assert_eq!(page_at(&l, 0.0), 0);
         assert_eq!(page_at(&l, 900.0), 1);
         assert_eq!(page_at(&l, 99999.0), 2);
+    }
+
+    #[test]
+    fn rows_pair_up_pages_the_way_a_book_does() {
+        use PageLayout::*;
+        let rows = |mode, n| {
+            let (mut out, mut start) = (Vec::new(), 0);
+            while start < n {
+                let len = row_len(mode, start, n);
+                out.push((start, len));
+                start += len;
+            }
+            out
+        };
+        assert_eq!(rows(Single, 3), [(0, 1), (1, 1), (2, 1)]);
+        assert_eq!(rows(Facing, 5), [(0, 2), (2, 2), (4, 1)]);
+        assert_eq!(rows(Book, 5), [(0, 1), (1, 2), (3, 2)]);
+        assert_eq!(rows(Book, 4), [(0, 1), (1, 2), (3, 1)]);
+        // Every page maps back to the start of its own row.
+        for mode in [Single, Facing, Book] {
+            for n in 1..9 {
+                for (start, len) in rows(mode, n) {
+                    for page in start..start + len {
+                        assert_eq!(row_start(mode, page), start, "{mode:?} {n} {page}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spreads_sit_either_side_of_the_gutter() {
+        let sizes = vec![
+            (600.0, 800.0),
+            (600.0, 800.0),
+            (600.0, 900.0),
+            (600.0, 800.0),
+        ];
+        let l = layout(&sizes, 1.0, PageLayout::Facing);
+        // Pages 1-2 share a row; the row is as tall as its tallest page.
+        assert_eq!(
+            l.tops,
+            vec![12.0, 12.0, 824.0, 824.0]
+                .into_iter()
+                .collect::<Vec<f32>>()
+        );
+        assert_eq!(l.lefts, vec![-606.0, 6.0, -606.0, 6.0]);
+        assert_eq!(l.total_height, 824.0 + 900.0 + 12.0);
+        assert_eq!(l.min_width, 2.0 * 606.0 + 24.0);
+        // Either page of a row finds the row's first page.
+        assert_eq!(page_at(&l, 100.0), 0);
+        assert_eq!(page_at(&l, 900.0), 2);
+
+        // A book's cover stands on the right-hand side, alone.
+        let l = layout(&sizes, 1.0, PageLayout::Book);
+        assert_eq!(l.tops, vec![12.0, 824.0, 824.0, 1736.0]);
+        assert_eq!(l.lefts, vec![6.0, -606.0, 6.0, -606.0]);
+    }
+
+    #[test]
+    fn stepping_moves_by_whole_spreads() {
+        let s = pdf::tests::session();
+        let path = pdf::tests::make_pdf(
+            s.pdfium,
+            "step.pdf",
+            &[&["1"], &["2"], &["3"], &["4"], &["5"]],
+        );
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        app.open(&ctx, path, None);
+        let target = |app: &mut App, forward| {
+            app.step_page(forward);
+            match app.jump.take() {
+                Some(Jump::Page(p)) => p,
+                _ => panic!("no jump"),
+            }
+        };
+        assert_eq!(target(&mut app, true), 1);
+        assert_eq!(target(&mut app, false), 0);
+
+        app.set_page_layout(PageLayout::Facing);
+        assert!(matches!(app.jump.take(), Some(Jump::Page(0))));
+        assert_eq!(target(&mut app, true), 2);
+        app.current_page = 2;
+        assert_eq!(target(&mut app, true), 4);
+        assert_eq!(target(&mut app, false), 0);
+        app.current_page = 4;
+        assert_eq!(target(&mut app, true), 4); // the end stays put
+        assert_eq!(target(&mut app, false), 2);
+
+        app.set_page_layout(PageLayout::Book);
+        app.current_page = 0;
+        assert_eq!(target(&mut app, true), 1);
+        app.current_page = 1;
+        assert_eq!(target(&mut app, true), 3);
+        assert_eq!(target(&mut app, false), 0);
+        app.current_page = 3;
+        assert_eq!(target(&mut app, false), 1);
+    }
+
+    #[test]
+    fn a_changed_file_is_reloaded_once_it_holds_still() {
+        use std::time::UNIX_EPOCH;
+        let at = |secs: u64, len: u64| Some((UNIX_EPOCH + Duration::from_secs(secs), len));
+        // Unchanged, or gone: nothing to do.
+        assert_eq!(reload_step(at(1, 10), None, at(1, 10)), Reload::Idle);
+        assert_eq!(reload_step(at(1, 10), None, None), Reload::Idle);
+        // A change waits for a second look; a file still growing keeps waiting.
+        assert_eq!(reload_step(at(1, 10), None, at(2, 10)), Reload::Wait);
+        assert_eq!(reload_step(at(1, 10), at(2, 10), at(2, 40)), Reload::Wait);
+        assert_eq!(reload_step(at(1, 10), at(2, 40), at(2, 40)), Reload::Now);
+        // Changed and then changed back before we looked.
+        assert_eq!(reload_step(at(1, 10), at(2, 10), at(1, 10)), Reload::Idle);
+    }
+
+    #[test]
+    fn the_open_file_is_reloaded_in_place_when_it_changes() {
+        let s = pdf::tests::session();
+        let path = pdf::tests::make_pdf(s.pdfium, "reload.pdf", &[&["one"], &["two"]]);
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        app.open(&ctx, path.clone(), None);
+        app.scale = 2.0;
+        app.fit_width = false;
+        app.scroll_y = 250.0;
+        app.current_page = 1;
+        assert_eq!(app.page_count(), 2);
+
+        // Nothing changed: no reload, state untouched.
+        app.check_reload();
+        assert!(app.doc.as_ref().unwrap().settling.is_none());
+
+        // Another program writes a longer version (and the clock moves on).
+        let longer = pdf::tests::make_pdf(s.pdfium, "reload-new.pdf", &[&["a"], &["b"], &["c"]]);
+        std::fs::copy(&longer, &path).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        app.check_reload(); // sees the change, waits
+        assert_eq!(app.page_count(), 2);
+        app.check_reload(); // still the same: reloads
+        assert_eq!(app.page_count(), 3);
+        // Where you were, and how you were looking, is kept.
+        assert_eq!(
+            (app.scale, app.fit_width, app.current_page),
+            (2.0, false, 1)
+        );
+        assert!(matches!(app.jump, Some(Jump::Y(y)) if y == 250.0));
+        assert_eq!(app.tabs.len(), 1);
+
+        // A file that stops being a PDF leaves the good copy on screen.
+        std::fs::write(&path, b"not a pdf at all").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later + Duration::from_secs(5))
+            .unwrap();
+        app.check_reload();
+        app.check_reload();
+        assert_eq!(app.page_count(), 3);
+        app.check_reload(); // and isn't retried every second
+        assert!(app.doc.as_ref().unwrap().settling.is_none());
+    }
+
+    #[test]
+    fn later_launches_open_tabs_and_apply_page_and_zoom() {
+        let s = pdf::tests::session();
+        let a = pdf::tests::make_pdf(s.pdfium, "msg-a.pdf", &[&["a"], &["b"], &["c"], &["d"]]);
+        let b = pdf::tests::make_pdf(s.pdfium, "msg-b.pdf", &[&["x"]]);
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        let (tx, rx) = mpsc::channel();
+        app.incoming = Some(rx);
+
+        tx.send(format!("{}\n-page=3\n-zoom=150", a.display()))
+            .unwrap();
+        tx.send(format!("{}\n/etc/passwd\nnotes.txt", b.display()))
+            .unwrap();
+        app.drain_incoming(&ctx);
+        // Only the PDFs became tabs; the window is asked to come forward.
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.raise);
+        app.raise = false;
+
+        // The same file again just shows its tab, and the page option still applies.
+        tx.send(format!("{}\n-page=99", a.display())).unwrap();
+        app.drain_incoming(&ctx);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, 0);
+        assert!(matches!(app.jump, Some(Jump::Page(3)))); // past the end: the last page
+        assert_eq!(app.page_count(), 4);
+
+        // An empty message (a bare second launch) only brings the window forward.
+        tx.send(String::new()).unwrap();
+        app.drain_incoming(&ctx);
+        assert!(app.raise && app.tabs.len() == 2);
+    }
+
+    #[test]
+    fn zoom_and_page_options_apply_to_a_new_tab() {
+        let s = pdf::tests::session();
+        let a = pdf::tests::make_pdf(s.pdfium, "view-a.pdf", &[&["a"], &["b"], &["c"]]);
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        let view = cli::View {
+            page: Some(2),
+            zoom: Some(cli::Zoom::Percent(200.0)),
+        };
+        app.open_with(&ctx, a, None, &view);
+        assert!(!app.fit_width && !app.fit_page);
+        assert_eq!(app.scale, 2.0 * ACTUAL_SIZE);
+        assert!(matches!(app.jump, Some(Jump::Page(1))));
+        app.apply_view(&cli::View {
+            page: None,
+            zoom: Some(cli::Zoom::FitPage),
+        });
+        assert!(app.fit_page);
+    }
+
+    #[test]
+    fn full_screen_remembers_and_restores_the_zoom() {
+        let s = pdf::tests::session();
+        let a = pdf::tests::make_pdf(s.pdfium, "full-a.pdf", &[&["a"], &["b"]]);
+        let ctx = egui::Context::default();
+        let mut app = App::with_pdfium(Ok(s.pdfium));
+        app.set_presentation(&ctx, true);
+        assert!(!app.presentation, "nothing to show yet");
+        app.open(&ctx, a, None);
+        app.zoom_by(1.5);
+        let zoom = app.scale;
+        app.set_presentation(&ctx, true);
+        assert!(app.presentation);
+        app.scale = 0.7; // what fitting the screen would do
+        app.set_presentation(&ctx, false);
+        assert!(!app.presentation);
+        assert_eq!(app.scale, zoom);
     }
 
     #[test]

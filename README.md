@@ -25,9 +25,28 @@ It does one thing: open a PDF and let you read, search, copy and print it.
 - **Links** work: click a link to jump to its page, or to open a web or mail link in your browser (hover to see where it goes; other kinds of link are ignored)
 - **Contents** panel (`Ctrl+B`) shows the document's table of contents when it has one; click an entry to jump there
 - **Go to page** with `Ctrl+G`, or click the page number in the toolbar
-- Right-click menu: Scroll / Select text, Copy, Select all, Rotate, Zoom, Fit width, Find, Print
+- **Page layouts**: one page, two pages side by side, or book view (the first page stands alone as a cover). Click the layout button in the toolbar, or press `Ctrl+6` / `Ctrl+7` / `Ctrl+8`
+- **Full screen** (`F11` or `F5`): no toolbar, one page (or spread) fitted to the screen on black. Space, `Enter`, the arrow keys, the mouse wheel or a click move on; right-click goes back; `Esc` leaves
+- **Reloads itself** when another program rewrites the open file (a LaTeX build, a report export), keeping your page and zoom. Files up to 100 MB are read into memory, so they are never locked while you view them
+- Right-click menu: Scroll / Select text, Copy, Select all, Rotate, Zoom, Fit width, page layout, Full screen, Find, Print
 - **Tabs**: open several PDFs at once. The tab strip appears when two or more are open. Each tab keeps its own page, zoom, rotation and search. `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+W` or the × (or a middle-click) closes one
-- Open with `Ctrl+O` (pick several at once), drag and drop, or `pdf-reada.exe a.pdf b.pdf`
+- **One window**: opening another PDF (from File Explorer, "Open with", or the command line) while PDF-Reada is running adds a tab to the existing window and brings it to the front. This uses a local Windows pipe, not the network
+- Open with `Ctrl+O` (pick several at once), drag and drop, or the command line (below)
+
+### Command line
+
+```
+pdf-reada.exe report.pdf -page 12 -zoom 150
+pdf-reada.exe book.pdf -zoom fit-page
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-page N` | Open at page *N* (the last page if *N* is too big) |
+| `-zoom N` | Zoom *N* percent, where 100 is actual size (10 to 800) |
+| `-zoom fit-width` / `fit-page` / `actual` | Fit the width, fit a whole page, or actual size |
+
+Unknown options are ignored.
 
 ## Install
 
@@ -51,6 +70,7 @@ Don't move the folder afterwards, or Windows loses track of it. To undo: Setting
 ## Limits
 
 - It is a viewer, not an editor.
+- Opening a second PDF reuses the running window only when both are started by the same Windows user.
 - Print restrictions set inside a PDF are advisory and are read only for older encryption (RC4 / AES-128). For AES-256 files the setting can't be read, so printing is allowed.
 - Printing uses plain Windows GDI. It is intended to work with any printer driver, including "Microsoft Print to PDF", but it is newer than the rest of the app, so please report problems.
 

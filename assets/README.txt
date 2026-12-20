@@ -11,6 +11,13 @@ Keep pdfium.dll in the same folder as the .exe - the viewer can't start without 
 
 Open a PDF with Ctrl+O, by dragging it onto the window, or from File Explorer (below).
 Each PDF opens in its own tab; click the x on a tab (or press Ctrl+W) to close it.
+If PDF-Reada is already running, opening another PDF (from File Explorer, for instance)
+adds a tab to that window and brings it to the front.
+If another program rewrites the PDF you are reading, the page reloads by itself.
+
+From a command prompt you can also choose where to start:
+  pdf-reada.exe report.pdf -page 12 -zoom 150
+  -zoom accepts a percentage (100 = actual size), fit-width, fit-page or actual.
 
 
 MAKE IT YOUR DEFAULT PDF VIEWER
@@ -41,6 +48,9 @@ Ctrl+[  Rotate left     Ctrl+]  Rotate right    Ctrl+0  Fit width
 Ctrl+W  Close tab       Ctrl+Tab / Ctrl+Shift+Tab  Next / previous tab
 Ctrl +/-  or Ctrl+mouse wheel  Zoom             Page Up / Page Down / Home / End  Move around
 Ctrl+1  Actual size     Ctrl+2  Fit page        Ctrl+G  Go to page      Ctrl+B  Contents panel
+Ctrl+6  One page        Ctrl+7  Two pages       Ctrl+8  Book view (cover alone)
+F11 or F5  Full screen: Space / Enter / arrows / wheel / click go on, right-click goes back,
+           Esc leaves
 
 Links in a PDF can be clicked: page links jump, and web or mail links open in your browser.
 
