@@ -94,12 +94,12 @@ cargo build --release --target x86_64-pc-windows-gnu
 Every push builds the Windows package and its checksum (the *Windows build* workflow). Pushing a version tag also publishes a GitHub Release with `SHA256SUMS.txt` attached:
 
 ```bash
-# set `version` in Cargo.toml (e.g. 0.2.0), commit and push, then:
-git tag v0.2.0
-git push origin v0.2.0
+# set `version` in Cargo.toml (e.g. 1.0.0), commit and push, then:
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
-The tag must match the version in `Cargo.toml`, or the build fails. A tag with a suffix such as `v0.2.0-rc1` becomes a pre-release.
+The tag must match the version in `Cargo.toml`, or the build fails. A tag with a suffix such as `v1.0.0-rc1` becomes a pre-release.
 
 ## Licences
 
