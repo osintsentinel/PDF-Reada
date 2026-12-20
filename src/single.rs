@@ -44,16 +44,27 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// The pipe's name; per user, so two people on one PC each get their own window.
-fn pipe_name(user: &str) -> Vec<u16> {
+/// The pipe's name. It is per user, and per exe location, so copies of different versions
+/// kept in different folders never hand files to each other.
+fn pipe_name(user: &str, exe: &str) -> Vec<u16> {
     let user: String = user.chars().filter(|c| *c != '\\' && *c != '\0').collect();
-    wide(&format!(r"\\.\pipe\PDF-Reada-{user}"))
+    // FNV-1a of the lower-cased path (Windows paths ignore case).
+    let hash = exe
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    wide(&format!(r"\\.\pipe\PDF-Reada-{user}-{hash:016x}"))
 }
 
 /// Decides whether this is the first copy; if not, hands `message` to the first one.
 pub fn claim(message: &str) -> Role {
     let user = std::env::var("USERNAME").unwrap_or_default();
-    claim_named(&pipe_name(&user), message)
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    claim_named(&pipe_name(&user, &exe), message)
 }
 
 fn claim_named(name: &[u16], message: &str) -> Role {
@@ -209,6 +220,14 @@ pub fn forwarder(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn each_exe_location_gets_its_own_pipe() {
+        let a = pipe_name("sam", r"C:\Tools\PDF-Reada-0.3\pdf-reada.exe");
+        assert_eq!(a, pipe_name("sam", r"c:\tools\pdf-reada-0.3\PDF-READA.EXE"));
+        assert_ne!(a, pipe_name("sam", r"C:\Tools\PDF-Reada-1.0\pdf-reada.exe"));
+        assert_ne!(a, pipe_name("kim", r"C:\Tools\PDF-Reada-0.3\pdf-reada.exe"));
+    }
 
     #[test]
     fn a_second_launch_reaches_the_first() {

@@ -70,7 +70,7 @@ Don't move the folder afterwards, or Windows loses track of it. To undo: Setting
 ## Limits
 
 - It is a viewer, not an editor.
-- Opening a second PDF reuses the running window only when both are started by the same Windows user.
+- Opening a second PDF reuses the running window only when both come from the same copy of `pdf-reada.exe` (same folder) and the same Windows user, so copies of different versions kept side by side stay separate.
 - Print restrictions set inside a PDF are advisory and are read only for older encryption (RC4 / AES-128). For AES-256 files the setting can't be read, so printing is allowed.
 - Printing uses plain Windows GDI. It is intended to work with any printer driver, including "Microsoft Print to PDF", but it is newer than the rest of the app, so please report problems.
 
