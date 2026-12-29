@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROJECT_URL: &str = "https://github.com/osintsentinel/PDF-Reada";
+/// Width of the box's contents, and the size of its icon, in points.
+const WIDTH: f32 = 420.0;
+const ICON: f32 = 72.0;
 
 /// What the box shows. Gathered when it opens, so nothing is read before it's wanted.
 pub struct About {
@@ -93,8 +96,8 @@ impl About {
         let icon = crate::window_icon().and_then(|i| {
             let full = image::RgbaImage::from_raw(i.width, i.height, i.rgba)?;
             let small =
-                image::imageops::resize(&full, 96, 96, image::imageops::FilterType::Triangle);
-            let pixels = egui::ColorImage::from_rgba_unmultiplied([96, 96], small.as_raw());
+                image::imageops::resize(&full, 144, 144, image::imageops::FilterType::Triangle);
+            let pixels = egui::ColorImage::from_rgba_unmultiplied([144, 144], small.as_raw());
             Some(ctx.load_texture("about-icon", pixels, Default::default()))
         });
         Self {
@@ -109,87 +112,142 @@ impl About {
     /// Draws the box. Returns false once it has been closed; `open` gets a web address or
     /// file the user asked to see.
     pub fn show(&mut self, ctx: &egui::Context, open: &mut Option<String>) -> bool {
-        let mut stay = true;
         let mut close = false;
+        let frame = egui::Frame::window(&ctx.style()).inner_margin(24);
         egui::Window::new("About PDF-Reada")
-            .open(&mut stay)
-            .collapsible(false)
+            .title_bar(false)
             .resizable(false)
+            .frame(frame)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(400.0);
-                ui.horizontal(|ui| {
-                    if let Some(icon) = &self.icon {
-                        ui.image((icon.id(), Vec2::splat(48.0)));
-                    }
-                    ui.vertical(|ui| {
-                        ui.heading("PDF-Reada");
-                        ui.label(format!("Version {VERSION}"));
-                    });
+                ui.set_width(WIDTH);
+                self.header(ui);
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+                self.facts(ui, open);
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Thank you to the authors of PDFium, egui and the other libraries \
+                             this is built on. Provided “as is”, without warranty of any kind.",
+                        )
+                        .small()
+                        .weak(),
+                    );
                 });
-                ui.add_space(4.0);
-                ui.label("A small, open source PDF viewer for Windows.");
-                ui.label("No network code, no telemetry, no tracking.");
-                if ui
-                    .link("Project page, updates and bug reports")
-                    .on_hover_text(PROJECT_URL)
-                    .clicked()
-                {
-                    *open = Some(PROJECT_URL.into());
-                }
+                ui.add_space(16.0);
+                close = self.buttons(ui);
+            });
+        !close && !ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    }
 
-                ui.separator();
-                ui.strong("Licence");
-                ui.label("MIT. Copyright © 2026 PDF-Reada contributors.");
-                ui.label("Provided “as is”, without warranty of any kind.");
+    fn header(&self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            if let Some(icon) = &self.icon {
+                ui.image((icon.id(), Vec2::splat(ICON)));
+                ui.add_space(6.0);
+            }
+            ui.label(egui::RichText::new("PDF-Reada").size(24.0).strong());
+            ui.label(egui::RichText::new(format!("Version {VERSION}")).weak());
+            ui.add_space(8.0);
+            ui.label("A small, open source PDF viewer for Windows.");
+            ui.label("No network code, no telemetry, no tracking.");
+        });
+    }
 
-                ui.separator();
-                ui.strong("Built on pdfium");
-                ui.label(
-                    "The PDF engine from the PDFium project (BSD-3-Clause / Apache-2.0), \
-                     as built by pdfium-binaries.",
-                );
+    /// The details, as a table: what on the left, the answer on the right.
+    fn facts(&self, ui: &mut egui::Ui, open: &mut Option<String>) {
+        egui::Grid::new("about-facts")
+            .num_columns(2)
+            .spacing(Vec2::new(20.0, 8.0))
+            .show(ui, |ui| {
+                let name = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(egui::RichText::new(text).weak());
+                };
+
+                name(ui, "Licence");
+                ui.label("MIT © 2026 PDF-Reada contributors");
+                ui.end_row();
+
+                name(ui, "PDF engine");
                 ui.label(format!(
-                    "pdfium version: {}",
-                    self.pdfium_version.as_deref().unwrap_or("unknown")
+                    "pdfium {}",
+                    self.pdfium_version
+                        .as_deref()
+                        .unwrap_or("(version unknown)")
                 ));
-                ui.label("Also uses egui and other Rust libraries. Thank you to their authors.");
+                ui.end_row();
+
+                name(ui, "");
+                ui.label("BSD-3-Clause / Apache-2.0, built by pdfium-binaries");
+                ui.end_row();
+
+                name(ui, "Licence files");
                 ui.horizontal(|ui| {
                     for (label, path) in [
                         ("Third-party notices", &self.notices),
                         ("Licences folder", &self.pdfium_licences),
                     ] {
                         if ui
-                            .add_enabled(path.is_some(), egui::Button::new(label))
+                            .add_enabled(path.is_some(), egui::Link::new(label))
                             .on_disabled_hover_text("Not found beside the program")
                             .clicked()
                         {
                             *open = path.as_ref().map(|p| p.display().to_string());
                         }
+                        ui.add_space(6.0);
                     }
                 });
+                ui.end_row();
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let label = if self.copied {
-                        "Copied"
-                    } else {
-                        "Copy details"
-                    };
-                    if ui
-                        .button(label)
-                        .on_hover_text("Versions of PDF-Reada, pdfium and Windows")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(details(self.pdfium_version.as_deref()));
-                        self.copied = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                });
+                name(ui, "Project");
+                if ui
+                    .link("Updates and bug reports")
+                    .on_hover_text(PROJECT_URL)
+                    .clicked()
+                {
+                    *open = Some(PROJECT_URL.into());
+                }
+                ui.end_row();
             });
-        stay && !close && !ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    }
+
+    /// "Copy details" on the left, "Close" on the right. Returns true for Close.
+    fn buttons(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut close = false;
+        ui.horizontal(|ui| {
+            // The toolbar's buttons are flat; in a dialog they should look like buttons.
+            let v = ui.visuals_mut();
+            v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
+            let size = Vec2::new(110.0, 30.0);
+            let label = if self.copied {
+                "Copied ✔"
+            } else {
+                "Copy details"
+            };
+            if ui
+                .add(egui::Button::new(label).min_size(size))
+                .on_hover_text("Versions of PDF-Reada, pdfium and Windows")
+                .clicked()
+            {
+                ui.ctx().copy_text(details(self.pdfium_version.as_deref()));
+                self.copied = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let v = ui.visuals_mut();
+                v.widgets.inactive.weak_bg_fill = v.selection.bg_fill;
+                v.widgets.hovered.weak_bg_fill = v.selection.bg_fill.gamma_multiply(0.85);
+                v.widgets.active.weak_bg_fill = v.selection.bg_fill.gamma_multiply(0.7);
+                let ink = v.selection.stroke.color;
+                let text = egui::RichText::new("Close").color(ink);
+                close = ui.add(egui::Button::new(text).min_size(size)).clicked();
+            });
+        });
+        close
     }
 }
 
