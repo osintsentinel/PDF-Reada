@@ -42,6 +42,7 @@ release page:  Get-FileHash .\PDF-Reada-<version>-windows-x64.zip -Algorithm SHA
 
 KEYS AND MOUSE
 --------------
+F1      About (versions and licences)
 Ctrl+O  Open            Ctrl+P  Print           Ctrl+F  Find (Enter / Shift+Enter: next / previous)
 Ctrl+C  Copy selection  Ctrl+A  Select all      Esc     Clear selection
 Ctrl+[  Rotate left     Ctrl+]  Rotate right    Ctrl+0  Fit width

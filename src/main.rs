@@ -1,5 +1,6 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
+mod about;
 mod cli;
 mod pdf;
 mod print;
@@ -457,6 +458,8 @@ struct App {
     pres_cursor_at: Instant,
     print_job: Option<print::Job>,
     want_print: bool,
+    /// The About box, while it is open.
+    about: Option<about::About>,
 }
 
 impl App {
@@ -507,6 +510,7 @@ impl App {
             pres_cursor_at: Instant::now(),
             print_job: None,
             want_print: false,
+            about: None,
         }
     }
 
@@ -951,6 +955,7 @@ impl App {
             return;
         }
         self.presentation = on;
+        self.about = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
         if on {
             self.pres_scale = Some(self.scale);
@@ -1211,6 +1216,9 @@ impl App {
             self.presentation_keys(ctx);
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            self.toggle_about(ctx);
+        }
         // Shift+Tab first, so Ctrl+Shift+Tab isn't taken for Ctrl+Tab.
         let (prev_tab, next_tab, close_tab) = ctx.input_mut(|i| {
             (
@@ -1322,7 +1330,8 @@ impl App {
         if select_all {
             self.select_all();
         }
-        if esc {
+        // Esc closes the About box first, leaving the selection alone.
+        if esc && self.about.is_none() {
             self.selection = None;
             self.selection_rects.clear();
         }
@@ -1430,6 +1439,15 @@ impl App {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // First in a right-to-left row, so it sits at the far right.
+                if ui
+                    .selectable_label(self.about.is_some(), "About")
+                    .on_hover_text("About PDF-Reada (F1)")
+                    .clicked()
+                {
+                    self.toggle_about(ctx);
+                }
+                ui.separator();
                 ui.add_enabled_ui(n > 0, |ui| {
                     let has_hits = !self.search.matches.is_empty();
                     if ui.add_enabled(has_hits, egui::Button::new("▶")).clicked() {
@@ -2002,6 +2020,26 @@ impl App {
         }
     }
 
+    fn toggle_about(&mut self, ctx: &egui::Context) {
+        self.about = match self.about {
+            Some(_) => None,
+            None => Some(about::About::new(ctx)),
+        };
+    }
+
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        let Some(about) = &mut self.about else { return };
+        let mut open = None;
+        if !about.show(ctx, &mut open) {
+            self.about = None;
+        }
+        if let Some(target) = open {
+            if let Err(e) = open_url(&target) {
+                self.error = Some(e);
+            }
+        }
+    }
+
     fn open_goto(&mut self) {
         if self.doc.is_some() {
             self.goto = Some(GoTo {
@@ -2249,6 +2287,7 @@ impl eframe::App for App {
         self.password_dialog(ctx);
         self.goto_dialog(ctx);
         self.print_progress(ctx);
+        self.about_dialog(ctx);
     }
 }
 
@@ -2293,7 +2332,7 @@ fn main() -> eframe::Result {
         }
     };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1100.0, 900.0])
+        .with_inner_size([1200.0, 900.0])
         .with_min_inner_size([480.0, 320.0]);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);

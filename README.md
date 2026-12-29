@@ -28,6 +28,7 @@ It does one thing: open a PDF and let you read, search, copy and print it.
 - **Page layouts**: one page, two pages side by side, or book view (the first page stands alone as a cover). Click the layout button in the toolbar, or press `Ctrl+6` / `Ctrl+7` / `Ctrl+8`
 - **Full screen** (`F11` or `F5`): no toolbar, one page (or spread) fitted to the screen on black. Space, `Enter`, the arrow keys, the mouse wheel or a click move on; right-click goes back; `Esc` leaves
 - **Reloads itself** when another program rewrites the open file (a LaTeX build, a report export), keeping your page and zoom. Files up to 100 MB are read into memory, so they are never locked while you view them
+- **About** (`F1`, far right of the toolbar): the app and pdfium versions, licences, and a button that copies the details for a bug report
 - Right-click menu: Scroll / Select text, Copy, Select all, Rotate, Zoom, Fit width, page layout, Full screen, Find, Print
 - **Tabs**: open several PDFs at once. The tab strip appears when two or more are open. Each tab keeps its own page, zoom, rotation and search. `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+W` or the × (or a middle-click) closes one
 - **One window**: opening another PDF (from File Explorer, "Open with", or the command line) while PDF-Reada is running adds a tab to the existing window and brings it to the front. This uses a local Windows pipe, not the network
