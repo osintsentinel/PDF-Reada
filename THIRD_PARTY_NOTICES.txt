@@ -1990,7 +1990,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-  - pdf-reada 1.0.1
+  - pdf-reada 1.0.2
 
 MIT License
 
