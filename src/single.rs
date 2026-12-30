@@ -229,6 +229,24 @@ mod tests {
         assert_ne!(a, pipe_name("kim", r"C:\Tools\PDF-Reada-0.3\pdf-reada.exe"));
     }
 
+    /// A second launch can be quicker than the listener thread: it connects, writes and
+    /// exits before anyone is waiting for it. Its message must still arrive.
+    #[test]
+    fn a_message_sent_before_the_listener_is_waiting_is_kept() {
+        let name = wide(&format!(
+            r"\\.\pipe\PDF-Reada-test-early-{}",
+            std::process::id()
+        ));
+        let Role::Primary(listener) = claim_named(&name, "") else {
+            panic!("the first claim should win");
+        };
+        assert!(matches!(claim_named(&name, "early.pdf"), Role::Forwarded));
+
+        let (tx, rx) = mpsc::channel();
+        listener.spawn(forwarder(tx, || {}));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "early.pdf");
+    }
+
     #[test]
     fn a_second_launch_reaches_the_first() {
         let name = wide(&format!(r"\\.\pipe\PDF-Reada-test-{}", std::process::id()));
