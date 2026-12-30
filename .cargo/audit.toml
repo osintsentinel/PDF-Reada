@@ -8,4 +8,15 @@
 # RUSTSEC-2026-0724 (zbus, denial of service over D-Bus) is the same Linux-only path: zbus
 # 4.4.0 comes from accesskit_unix and has no patched 4.x release. The other zbus in the
 # lock file (from rfd) is at the patched version.
-ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195", "RUSTSEC-2026-0724"]
+#
+# RUSTSEC-2026-0740 (zbus) and RUSTSEC-2026-0741 (zvariant) are the same story: the 4.x
+# copies under accesskit_unix have no patched 4.x release, and Windows never builds them.
+# The 5.x copies (from rfd) are patched. An ignore covers every version, so when updating
+# the lock file, check that 5.x stays at zbus >= 5.19.2 and zvariant >= 5.15.2.
+ignore = [
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
+]
