@@ -8,7 +8,8 @@
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
@@ -160,8 +161,10 @@ impl Listener {
                 // SAFETY: `pipe` stays valid for the life of the process (this thread
                 // never closes it) and the buffers are local to each iteration.
                 unsafe {
+                    // ERROR_NO_DATA means a sender connected, wrote and left before we
+                    // got here. What it wrote is still in the pipe, so read it.
                     let connected = ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0
-                        || GetLastError() == ERROR_PIPE_CONNECTED;
+                        || matches!(GetLastError(), ERROR_PIPE_CONNECTED | ERROR_NO_DATA);
                     if !connected {
                         DisconnectNamedPipe(pipe);
                         std::thread::sleep(Duration::from_millis(200));
@@ -227,6 +230,27 @@ mod tests {
         assert_eq!(a, pipe_name("sam", r"c:\tools\pdf-reada-0.3\PDF-READA.EXE"));
         assert_ne!(a, pipe_name("sam", r"C:\Tools\PDF-Reada-1.0\pdf-reada.exe"));
         assert_ne!(a, pipe_name("kim", r"C:\Tools\PDF-Reada-0.3\pdf-reada.exe"));
+    }
+
+    /// A second launch can be quicker than the listener thread: it connects, writes and
+    /// exits before anyone is waiting for it. Its message must still arrive.
+    #[test]
+    fn a_message_sent_before_the_listener_is_waiting_is_kept() {
+        let name = wide(&format!(
+            r"\\.\pipe\PDF-Reada-test-early-{}",
+            std::process::id()
+        ));
+        let Role::Primary(listener) = claim_named(&name, "") else {
+            panic!("the first claim should win");
+        };
+        assert!(matches!(claim_named(&name, "early.pdf"), Role::Forwarded));
+
+        let (tx, rx) = mpsc::channel();
+        listener.spawn(forwarder(tx, || {}));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "early.pdf"
+        );
     }
 
     #[test]
