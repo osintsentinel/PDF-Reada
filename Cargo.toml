@@ -1,6 +1,6 @@
 [package]
 name = "pdf-reada"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Open source PDF viewer for Windows"
 license = "MIT"
@@ -18,7 +18,7 @@ winresource = "0.1"
 
 [target."cfg(windows)".dependencies]
 raw-window-handle = "0.6"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_System_IO", "Win32_System_Pipes", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Wdk_System_SystemServices", "Win32_System_SystemInformation", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_System_IO", "Win32_System_Pipes", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 lto = true
