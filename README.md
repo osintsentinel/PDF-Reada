@@ -92,7 +92,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## Releasing
 
-Every push builds the Windows package and its checksum (the *Windows build* workflow). Pushing a version tag also publishes a GitHub Release with `SHA256SUMS.txt` attached:
+Every pull request is tested and packaged by the *Windows build* workflow (merging to `main` doesn't build again). Pushing a version tag builds once more and publishes a GitHub Release with `SHA256SUMS.txt` attached:
 
 ```bash
 # set `version` in Cargo.toml (e.g. 1.0.0), commit and push, then:
